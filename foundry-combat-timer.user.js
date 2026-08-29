@@ -143,6 +143,18 @@
   function isTurnStart(seg) {
     return seg.trigger === "turn" || seg.trigger === "resume";
   }
+  // Segments that should still open their own fresh row/group in the
+  // segment LIST even though they don't open a fresh turn SLOT for stats
+  // purposes. A "delay-resume" segment (see switchTurn()) happens far away
+  // in time from the announce-delay turn it's actually completing - other
+  // combatants' turns ran in between - so visually absorbing it into
+  // whatever's currently open would misattribute it entirely; it needs its
+  // own row (buildTurnSlots() is what reattaches it to the right slot for
+  // stats - see there for why display and stats grouping deliberately
+  // diverge here).
+  function opensDisplayGroup(seg) {
+    return isTurnStart(seg) || seg.trigger === "delay-resume";
+  }
   function segMs(seg) {
     return (seg.end ?? Date.now()) - seg.start;
   }
@@ -345,6 +357,14 @@
   function buildTurnSlots(segs) {
     const slots = [];
     let afterIgnored = false;
+    let currentRound; // sentinel (undefined) so the very first segment always resets the map below
+    // Each combatant's own most recent slot THIS round - lets a
+    // "delay-resume" segment (see switchTurn()) reattach to the turn it's
+    // actually completing instead of opening a new one or bleeding into
+    // whatever's currently open, which could belong to someone else
+    // entirely. Cleared on every round boundary since a delay never spans
+    // rounds - "later this round" is the whole mechanic.
+    const openSlotByCombatant = new Map();
     for (const seg of segs) {
       if (seg.category === "ignore") {
         // A wall-clock gap someone manually marked as not real time (e.g.
@@ -353,8 +373,28 @@
         afterIgnored = true;
         continue;
       }
+      if (seg.round !== currentRound) {
+        currentRound = seg.round;
+        openSlotByCombatant.clear();
+      }
+      if (seg.trigger === "delay-resume" && seg.combatantId && openSlotByCombatant.has(seg.combatantId)) {
+        // Not a new turn - this combatant delayed earlier in the round and
+        // is now taking the turn they held open. Extend the slot they
+        // already have: this segment still counts as in-turn time (it's
+        // matched against the same designatedOwner in perCombatantStats()),
+        // and the slot's end - what turnWindowStats()/betweenTurnStats()
+        // measure turn-to-turn gaps from - becomes THIS segment's end, not
+        // the announcement's.
+        const slot = openSlotByCombatant.get(seg.combatantId);
+        slot.end = seg.end ?? Date.now();
+        slot.segments.push(seg);
+        afterIgnored = false;
+        continue;
+      }
       if (!slots.length || isTurnStart(seg) || afterIgnored) {
-        slots.push({ designatedOwner: seg.ownerId ?? null, start: seg.start, end: seg.end ?? Date.now(), segments: [seg] });
+        const slot = { designatedOwner: seg.ownerId ?? null, start: seg.start, end: seg.end ?? Date.now(), segments: [seg] };
+        slots.push(slot);
+        if (seg.combatantId) openSlotByCombatant.set(seg.combatantId, slot);
       } else {
         const slot = slots[slots.length - 1];
         slot.end = seg.end ?? Date.now();
@@ -1071,7 +1111,7 @@
         id: uid(),
         start: Date.now(),
         end: null,
-        trigger: null, // "turn" | "pause" | "unpause" | "resume" | "split"
+        trigger: null, // "turn" | "pause" | "unpause" | "resume" | "split" | "backtrack" | "delay-resume"
         combatId: null, // which Combat document this belongs to - used to detect a genuinely new encounter
         round: null, // only known at creation time - can't be reconstructed later from timestamps alone
         turnIndex: null,
@@ -1080,6 +1120,7 @@
         actorId: null, // stable across the encounter (and across sessions), unlike combatantId
         actorType: null, // combatant.actor.type - raw value, stored as-is; see isPcActorType() for what counts as "a real PC" vs a player-owned summon/pet, which "ownerId !== null" alone can't distinguish
         ownerId: null,
+        initiative: null, // combatant.initiative at creation time - the signal switchTurn() uses to tell a genuine mid-round reorder (PF2e's defeat/delay reorder rules) from a GM just navigating backward, see there
         overrideOwnerId: null, // manual reassignment to a specific player, wins over ownerId
         defeated: false,
         category: "player",
@@ -1101,6 +1142,7 @@
         actorId: combatant?.actor?.id ?? null,
         actorType: combatant?.actor?.type ?? null,
         ownerId,
+        initiative: combatant?.initiative ?? null,
         defeated: combatant?.isDefeated ?? false,
         category: defaultCategory(trigger, prev, ownerId, ui.setupPauseThresholdMs),
       });
@@ -1116,6 +1158,14 @@
       if (!currentSegment) return;
       const carryOver = { ...currentSegment }; // copy before closeSegment() mutates the original's `end`
       closeSegment();
+      // Ending a reassignment (e.g. closing out a reaction handed to someone
+      // else) also has to drop the "player" category that reassignment
+      // forced onto the segment - otherwise a still-unowned technical turn
+      // (a monster) is left mislabeled "Player" with nobody actually
+      // credited, instead of reverting to defaultCategory()'s normal "gm".
+      // An ordinary continuation split (no reassignment in play) keeps its
+      // category untouched, same as always.
+      const reassigned = !!carryOver.overrideOwnerId;
       currentSegment = makeSegment({
         ...carryOver, // same technical identity and category - a split is a continuation, not a reclassification
         id: uid(),
@@ -1123,6 +1173,7 @@
         end: null,
         trigger: "split",
         overrideOwnerId: null, // a split does NOT inherit a manual reassignment - it reverts to the technical owner
+        ...(reassigned ? { category: defaultCategory("split", carryOver, carryOver.ownerId) } : {}),
       });
       selectedSession = "current";
       persist();
@@ -1234,6 +1285,22 @@
       if (viewedArchive?.id === id) viewedArchive = null;
     }
 
+    // This combatant's own most recent segment from the given round, if
+    // any - a plain backward scan of the flat session timeline (not
+    // buildTurnSlots()'s grouped view), since switchTurn() needs to know
+    // per-COMBATANT history, not per-slot. No early-exit on round mismatch:
+    // a "backtrack"/"delay-resume" segment can carry a different round than
+    // its chronological neighbors (see buildTurnSlots()), so only an exact
+    // combatantId+round match is a safe stopping signal.
+    function lastSegmentForCombatantInRound(combatantId, round) {
+      if (!combatantId || round == null) return null;
+      for (let i = segments.length - 1; i >= 0; i--) {
+        const s = segments[i];
+        if (s.combatantId === combatantId && s.round === round) return s;
+      }
+      return null;
+    }
+
     function switchTurn(combat) {
       const newCombatId = combat?.id ?? null;
       const hasExistingData = !!currentSegment || segments.length > 0;
@@ -1245,8 +1312,36 @@
       if (newCombatId && hasExistingData && knownCombatId !== newCombatId) {
         archiveSessionIfNeeded();
       }
+      // Foundry's turn tracker can visit the same round-position twice for
+      // reasons that mean very different things:
+      // - A GM navigating backward to fix a mistake (revisiting a
+      //   combatant who already had a real turn this round, nothing about
+      //   their own position actually changed) - not a genuinely new turn,
+      //   see "backtrack" in isTurnStart()/buildDisplayGroups().
+      // - A genuine mid-round reorder - PF2e's rule that a defeated PC's
+      //   remaining turn relocates to right after whoever downed them, or a
+      //   delayed combatant re-inserting themselves wherever they choose to
+      //   act. Both change that combatant's own `initiative` score, which is
+      //   what actually reorders the tracker - so that's the signal used
+      //   here, not raw turn-index position (a legitimate reorder can move
+      //   backward just as easily as a GM's own mistake can). A delayed
+      //   combatant's return is "delay-resume": buildTurnSlots() reattaches
+      //   it to the announce-delay turn it's completing instead of counting
+      //   a second turn (see there), but it still gets its own row in the
+      //   segment list (opensDisplayGroup()).
+      // - Simply the first time this combatant has come up this round at
+      //   all (including catching up on a combatant skipped past entirely)
+      //   - always a genuine "turn", regardless of what the raw position
+      //   looks like relative to whatever ran immediately before it.
+      const newCombatantId = combat?.combatant?.id ?? null;
+      const newRound = combat?.round ?? null;
+      const newInitiative = combat?.combatant?.initiative ?? null;
+      const priorThisRound = lastSegmentForCombatantInRound(newCombatantId, newRound);
+      const trigger = !priorThisRound ? "turn"
+        : priorThisRound.initiative !== newInitiative ? "delay-resume"
+        : "backtrack";
       closeSegment();
-      openSegment("turn", combat?.combatant ?? null, combat);
+      openSegment(trigger, combat?.combatant ?? null, combat);
     }
 
     Hooks.on("combatStart", (combat) => switchTurn(combat));
@@ -3135,7 +3230,7 @@
     function buildDisplayGroups() {
       const groups = [];
       for (const seg of allSegments()) {
-        if (!groups.length || isTurnStart(seg)) {
+        if (!groups.length || opensDisplayGroup(seg)) {
           groups.push({ key: seg.id, opener: seg, round: seg.round, segments: [seg] });
         } else {
           groups[groups.length - 1].segments.push(seg);
@@ -3240,6 +3335,8 @@
       const live = seg.end === null;
       const triggerIcon = seg.trigger === "pause" ? "⏸ "
         : seg.trigger === "split" ? "✂️ "
+        : seg.trigger === "backtrack" ? "↩ "
+        : seg.trigger === "delay-resume" ? "⏩ "
         : (seg.trigger === "unpause" || seg.trigger === "resume") ? "▶ " : "";
       const technicalName = seg.combatantId ? seg.combatantName : "(no combat)";
       const { primary, secondary, isNote } = segmentDisplayName(seg, technicalName, null);
@@ -3342,8 +3439,19 @@
       // by the OPENER's own category/override - a child segment elsewhere in
       // the group being reassigned or recategorized is already flagged by
       // the composition chip, and shows correctly once expanded, without
-      // changing what the collapsed header's own name line says.
-      const { primary: openerPrimary, secondary: openerSecondaryName, isNote: openerIsNote } = segmentDisplayName(opener, opener.combatantName, who);
+      // changing what the collapsed header's own name line says. EXCEPT: a
+      // group is structurally "this combatant's turn" (it starts at
+      // isTurnStart()), so if the opener itself is the non-genuine outlier
+      // (e.g. its first sliver got tagged Setup before the turn's actual
+      // action happened) the header must not read as "Setup" for the whole
+      // turn - it falls back to the plain technical identity instead, same
+      // as if the opener had never been recategorized. A genuine reassignment
+      // of the opener (category "player", overrideOwnerId set) still takes
+      // priority and is shown, same as before.
+      const openerGenuine = opener.category === "player" || (opener.category === "gm" && opener.ownerId == null);
+      const { primary: openerPrimary, secondary: openerSecondaryName, isNote: openerIsNote } = openerGenuine
+        ? segmentDisplayName(opener, opener.combatantName, who)
+        : { primary: opener.combatantName, secondary: who, isNote: false };
       const openerSecondary = openerSecondaryName
         ? ` <span style="opacity:0.45;">${openerIsNote ? `(from ${escapeHtml(openerSecondaryName)})` : escapeHtml(openerSecondaryName)}</span>`
         : "";
