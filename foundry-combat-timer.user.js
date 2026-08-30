@@ -159,6 +159,28 @@
     return (seg.end ?? Date.now()) - seg.start;
   }
 
+  // Floor for any manual time-editing operation (boundary trade or
+  // retroactive split, see the segment-list "⋯"/"✂️" controls) - neither
+  // side of a trade, nor a newly carved-off segment, is ever allowed to
+  // shrink below this.
+  const MIN_SEGMENT_MS = 1000;
+  // Shifts the shared boundary between two adjacent, CLOSED segments by
+  // deltaMs (positive = later) - trades time between two EXISTING segments,
+  // never creates or destroys any. Clamped so neither side's own duration
+  // drops below MIN_SEGMENT_MS. Returns the actually-applied delta (0 if
+  // the pair isn't genuinely adjacent, or either is still running).
+  function adjustSegmentBoundary(prevSeg, nextSeg, deltaMs) {
+    if (!prevSeg || !nextSeg || prevSeg.end == null || nextSeg.end == null) return 0;
+    if (prevSeg.end !== nextSeg.start) return 0; // not actually contiguous
+    const prevDur = prevSeg.end - prevSeg.start;
+    const nextDur = nextSeg.end - nextSeg.start;
+    const clamped = Math.max(-(prevDur - MIN_SEGMENT_MS), Math.min(nextDur - MIN_SEGMENT_MS, deltaMs));
+    if (clamped === 0) return 0;
+    prevSeg.end += clamped;
+    nextSeg.start += clamped;
+    return clamped;
+  }
+
   const SETUP_PAUSE_THRESHOLD_MS = 5000; // a pause right after a short prior segment is likely a round-boundary pause, not a mid-decision one - default; user-adjustable via ui.setupPauseThresholdMs (see Settings)
   // Setup is a GM-only category (see CATEGORY_META in init()) - a segment
   // with a player owner can never default to, or inherit, "setup".
@@ -192,7 +214,12 @@
     const primaryIdx = items.findIndex(isPrimary);
     const primary = primaryIdx >= 0 ? items[primaryIdx] : items[items.length - 1];
     const ordered = [...items.filter((it) => it !== primary), primary];
-    const minShade = 0.45;
+    // Raised from 0.45 - with capEntities() no longer applied to the GM bar
+    // (monsters are never merged away, see buildGmBarSegments()), a bar can
+    // legitimately carry many entities; keeping the darkest one closer to
+    // full brightness leaves more of the range usable instead of crushing
+    // most entities toward a muddy, hard-to-tell-apart floor.
+    const minShade = 0.6;
     return ordered.map((item, i) => ({
       item,
       shade: ordered.length <= 1 ? 1 : minShade + (1 - minShade) * (i / (ordered.length - 1)),
@@ -542,7 +569,18 @@
     let longestTurn = null, shortestTurn = null;
     for (const [ownerId, list] of byOwner) {
       for (const slot of list) {
-        const ms = slot.end - slot.start;
+        // slot.end - slot.start would include EVERY segment absorbed into
+        // the slot, regardless of category - a chunk manually recategorized
+        // "team" (shared/group time, not this player's own turn) would
+        // inflate "longest turn" for whoever's slot it happened to fall in.
+        // Sum only the segments that actually count as this player's own
+        // credited time instead - same category/context filter
+        // perCombatantStats()/turnWindowStats() already use for "real
+        // in-turn time" - so team time is excluded here too, consistent
+        // with how it's excluded from every other per-player total.
+        const ms = slot.segments.reduce((sum, s) => (
+          (s.category === "player" || s.category === "gm") && hasCombatContext(s) ? sum + segMs(s) : sum
+        ), 0);
         if (!longestTurn || ms > longestTurn.ms) longestTurn = { ownerId, ms };
         if (!shortestTurn || ms < shortestTurn.ms) shortestTurn = { ownerId, ms };
       }
@@ -1179,6 +1217,55 @@
       persist();
     }
 
+    // The retroactive equivalent of splitCurrentSegment(), for a reaction
+    // (or similar) noticed only after the tracker already moved on - carves
+    // a brand-new segment out of one end of an already-CLOSED segment
+    // instead of the live running one. `fromEnd: true` takes the carved
+    // time off the segment's tail (the common case - something was missed
+    // near the end of that turn); false takes it off the head instead.
+    // Same technical-identity carryover and category recompute as a live
+    // split - the new segment starts out at the default for its (unchanged)
+    // ownerId, then gets manually recategorized/reassigned same as always.
+    // Works on the CURRENTLY SELECTED session, live or archived alike (see
+    // getSelectedSessionData()), same as a category reassignment does.
+    function insertRetroactiveSplit(seg, durationMs, fromEnd) {
+      if (!seg || seg.end == null) return false;
+      const totalDur = seg.end - seg.start;
+      const clamped = Math.min(durationMs, totalDur - MIN_SEGMENT_MS);
+      if (clamped < MIN_SEGMENT_MS) return false; // not enough room to carve anything out
+      const { segs } = getSelectedSessionData();
+      const idx = segs.indexOf(seg);
+      if (idx === -1) return false;
+      const boundary = fromEnd ? seg.end - clamped : seg.start + clamped;
+      const newSeg = makeSegment({
+        id: uid(),
+        start: fromEnd ? boundary : seg.start,
+        end: fromEnd ? seg.end : boundary,
+        trigger: "split",
+        combatId: seg.combatId,
+        round: seg.round,
+        turnIndex: seg.turnIndex,
+        combatantId: seg.combatantId,
+        combatantName: seg.combatantName,
+        actorId: seg.actorId,
+        actorType: seg.actorType,
+        ownerId: seg.ownerId,
+        initiative: seg.initiative,
+        defeated: seg.defeated,
+        overrideOwnerId: null,
+        category: defaultCategory("split", seg, seg.ownerId, ui.setupPauseThresholdMs),
+      });
+      if (fromEnd) {
+        seg.end = boundary;
+        segs.splice(idx + 1, 0, newSeg);
+      } else {
+        seg.start = boundary;
+        segs.splice(idx, 0, newSeg);
+      }
+      markSelectedSessionDirty();
+      return true;
+    }
+
     function reconcileWithLiveState() {
       const liveCombat = game.combat ?? null;
       const liveCombatant = liveCombat?.combatant ?? null;
@@ -1682,9 +1769,14 @@
     // Same idea as buildPlayerBarRows() but for the combined GM/Monsters bar
     // - one segment per contributing combatant, no indicator row (the GM
     // bucket doesn't track paused/out-of-turn time the way a player does).
+    // Deliberately never runs through capEntities() - a player's own
+    // controlled entities are usually one or two, so merging the rest into
+    // "+N more" barely loses anything, but a GM bar can legitimately have
+    // many distinct monsters, and that's exactly the breakdown this bar (and
+    // buildGmMonsterBreakdownRows() below it) exists to show - collapsing it
+    // away would defeat the point.
     function buildGmBarSegments(gm, gmColor) {
-      const entities = capEntities(gm.byEntity, (en) => en.ms, () => false);
-      const ordered = orderAndShade(entities, () => false)
+      const ordered = orderAndShade(gm.byEntity, () => false)
         .map(({ item, shade }) => ({ item, color: darkenHex(gmColor, shade) }));
       const showLabels = ordered.length > 1;
       const parts = ordered.map(({ item, color }) => ({
@@ -1693,9 +1785,43 @@
         label: showLabels ? escapeHtml(item.name) : null,
         labelPct: 28,
         altLabel: showLabels ? formatDuration(Math.round(item.ms / 1000)) : null,
-        title: item.mergedNames ? item.mergedNames.join(", ") : `${item.name} · ${formatDuration(Math.round(item.ms / 1000))}`,
+        title: `${item.name} · ${formatDuration(Math.round(item.ms / 1000))}`,
       }));
-      return proportionalSegmentsHtml(parts, 12);
+      return {
+        html: proportionalSegmentsHtml(parts, 12),
+        // Handed to buildGmMonsterBreakdownRows() so a monster reads as the
+        // same color there as it does in this stacked bar, even though the
+        // breakdown re-sorts by time instead of turn order.
+        colorByEntity: new Map(ordered.map(({ item, color }) => [item.combatantId, color])),
+      };
+    }
+
+    // One left-aligned bar per monster underneath the stacked GM bar, sorted
+    // by time taken (not turn order, unlike the stack above) so the biggest
+    // contributors are easy to spot at a glance. Scaled to the longest
+    // individual monster's own time, not the GM's combined total - scaling
+    // to the total would leave every bar looking tiny once there are more
+    // than a couple of monsters. Never capped, same reasoning as
+    // buildGmBarSegments() - the whole point is seeing every monster.
+    function buildGmMonsterBreakdownRows(gm, colorByEntity) {
+      if (gm.byEntity.length < 2) return ""; // nothing to break down with a single contributor
+      const sorted = [...gm.byEntity].sort((a, b) => b.ms - a.ms);
+      const maxMs = Math.max(1, ...sorted.map((en) => en.ms));
+      const rows = sorted.map((en) => {
+        const pct = Math.max(4, Math.round((en.ms / maxMs) * 100));
+        const color = colorByEntity.get(en.combatantId) ?? OWNER_MERGED_COLOR;
+        return `
+          <div style="margin:3px 0;">
+            <div style="display:flex; justify-content:space-between; gap:6px; font-size:10px; margin-bottom:1px; opacity:0.8; color:#eee !important;">
+              <span title="${escapeHtml(en.name)}" style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(en.name)}</span>
+              <span style="flex-shrink:0;">${formatDuration(Math.round(en.ms / 1000))}</span>
+            </div>
+            <div style="background:rgba(255,255,255,0.06) !important; border-radius:3px; height:6px; overflow:hidden;">
+              <div style="width:${pct}%; height:100%; background:${color} !important;"></div>
+            </div>
+          </div>`;
+      }).join("");
+      return `<div style="margin-top:4px; padding-left:14px; border-left:2px solid rgba(255,255,255,0.08);">${rows}</div>`;
     }
 
     // Shared card chrome (see hard constraint #2) - the single place the
@@ -1748,14 +1874,16 @@
           avg = ` · Ø ${formatDuration(Math.round(gmRounds.avgMs / 1000))}/round`;
         }
 
-        let fillInner, indicatorRow = "";
+        let fillInner, indicatorRow = "", monsterBreakdown = "";
         if (e.kind === "player") {
           const built = buildPlayerBarRows(e);
           fillInner = built.mainSegs;
           indicatorRow = built.indicatorRow;
           if (indicatorRow) anyIndicator = true;
         } else if (e.kind === "gm") {
-          fillInner = buildGmBarSegments(e, e.color);
+          const built = buildGmBarSegments(e, e.color);
+          fillInner = built.html;
+          monsterBreakdown = buildGmMonsterBreakdownRows(e, built.colorByEntity);
         } else {
           fillInner = `<div style="width:100%; height:100%; background:${e.color} !important;
                              box-shadow:inset 0 1px 0 rgba(255,255,255,0.25) !important;"></div>`;
@@ -1771,6 +1899,7 @@
               <div style="width:${pct}%; height:100%; display:flex;">${fillInner}</div>
             </div>
             ${indicatorRow ? `<div style="width:${pct}%;">${indicatorRow}</div>` : ""}
+            ${monsterBreakdown}
           </div>`;
       }).join("");
 
@@ -2439,6 +2568,10 @@
     let expandedGroups = new Set();     // turn-slot keys (opening segment id) currently expanded
     let liveGroupsSeeded = new Set();   // live-group keys already given their one-time default-expanded seed
     let openCatSegId = null;            // which segment has its category picker open
+    let boundaryOpenId = null;          // the older (prev) segment's id whose boundary-trade stepper is open, if any
+    let retroSplitSegId = null;         // which segment has its retroactive-split stepper open
+    let retroSplitDurationS = 15;       // current stepper value (seconds) for whichever retro-split is open
+    let retroSplitFromEnd = true;       // true = carve the new segment off the end (default), false = off the start
     let menuOpen = false;               // the ⋯ overflow menu
     let postMenuOpen = false;           // the "Post report" dropdown
     let postMenuPicking = null;         // null | "recent" | "campaign" - which window picker the post-menu is showing instead of the report list
@@ -3257,7 +3390,10 @@
     // being thrown away once per second. Only the durations of the live
     // segment/group tick, and those are patched in place.
     function segmentSignature(groups) {
-      const parts = [selectedSession, segFilter, openCatSegId ?? "", playerPickerSegId ?? "", [...expandedGroups].sort().join(",")];
+      const parts = [
+        selectedSession, segFilter, openCatSegId ?? "", playerPickerSegId ?? "", [...expandedGroups].sort().join(","),
+        boundaryOpenId ?? "", retroSplitSegId ?? "", retroSplitSegId ? `${retroSplitDurationS}:${retroSplitFromEnd}` : "",
+      ];
       for (const g of groups) {
         parts.push(`G${g.key}:${g.segments.length}`);
         for (const s of g.segments) {
@@ -3265,7 +3401,10 @@
           // place on already-created segments when a module reveals a
           // hidden NPC name mid-combat, and without it in the signature the
           // list wouldn't reflect that until some other field changed too.
-          parts.push(`${s.id}:${s.category}:${s.overrideOwnerId ?? ""}:${s.defeated ? 1 : 0}:${s.combatantName}:${s.end === null ? "live" : s.end}`);
+          // start included alongside end - a boundary trade (see
+          // adjustSegmentBoundary()) can shift a segment's start without
+          // its own end ever changing (it's the neighbor's end that moved).
+          parts.push(`${s.id}:${s.category}:${s.overrideOwnerId ?? ""}:${s.defeated ? 1 : 0}:${s.combatantName}:${s.start}:${s.end === null ? "live" : s.end}`);
         }
       }
       return parts.join("|");
@@ -3331,6 +3470,59 @@
       return { primary: technicalName, secondary: fallbackWho, isNote: false };
     }
 
+    // A thin, clickable divider between two consecutive CLOSED segments
+    // within an expanded group, letting their shared boundary be nudged
+    // (see adjustSegmentBoundary()) - trading time between two EXISTING
+    // segments without creating or destroying either one. Only rendered
+    // when the pair is genuinely adjacent - a filtered view can hide
+    // segments in between, breaking contiguity - and both sides are already
+    // closed; the live running segment already has its own ✂️ Split button
+    // and isn't a trade partner here.
+    function boundaryDividerHTML(prevSeg, nextSeg) {
+      if (prevSeg.end == null || nextSeg.end == null || prevSeg.end !== nextSeg.start) return "";
+      // Both ids encoded directly (pipe-delimited - a UUID never contains
+      // one) rather than re-deriving the neighbor by array position later,
+      // so the handler can't accidentally grab the wrong segment.
+      const key = `${prevSeg.id}|${nextSeg.id}`;
+      const open = boundaryOpenId === key;
+      const stepper = open ? `
+        <div style="display:flex; align-items:center; justify-content:center; gap:5px; font-size:10px; padding:2px 0;">
+          <span data-boundary-delta="${key}|-10" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">−10s</span>
+          <span data-boundary-delta="${key}|-5" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">−5s</span>
+          <span style="font-variant-numeric:tabular-nums; opacity:0.7;">${formatClock(prevSeg.end)}</span>
+          <span data-boundary-delta="${key}|5" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">+5s</span>
+          <span data-boundary-delta="${key}|10" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">+10s</span>
+        </div>` : "";
+      return `
+        <div data-boundary-toggle="${key}" data-hover title="Nudge the boundary between these two segments"
+             style="text-align:center; opacity:0.35; font-size:9px; cursor:pointer; letter-spacing:1px; padding:1px 0;">⋯</div>
+        ${stepper}`;
+    }
+
+    // Inline control on a CLOSED segment's row for carving a brand-new
+    // segment out of one end of it (see insertRetroactiveSplit()) - the
+    // retroactive equivalent of the live ✂️ Split button, for a reaction (or
+    // similar) noticed only after the tracker already moved on.
+    function retroSplitPickerHTML(seg) {
+      const maxS = Math.max(1, Math.floor((segMs(seg) - MIN_SEGMENT_MS) / 1000));
+      const durationS = Math.min(retroSplitDurationS, maxS);
+      const dirChip = (label, isEnd) => {
+        const active = retroSplitFromEnd === isEnd;
+        return `<span class="ctp-chip" data-retro-dir="${seg.id}:${isEnd}" ${active ? "" : "data-hover"}
+          style="${active ? `background:${THEME.accent}; color:#fff;` : `border:1px solid ${THEME.chipBorder};`}">${label}</span>`;
+      };
+      return `
+        <div style="display:flex; align-items:center; gap:5px; margin-top:5px; font-size:11px; flex-wrap:wrap;">
+          <span style="opacity:0.6;">Split off</span>
+          <span data-retro-delta="${seg.id}:-5" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">−</span>
+          <span style="font-variant-numeric:tabular-nums; min-width:2.5em; text-align:center;">${durationS}s</span>
+          <span data-retro-delta="${seg.id}:5" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">+</span>
+          ${dirChip("from end", true)}
+          ${dirChip("from start", false)}
+          <span data-retro-confirm="${seg.id}" data-hover style="cursor:pointer; padding:0 8px; border-radius:4px; background:${THEME.accent};">✂️ Confirm</span>
+        </div>`;
+    }
+
     function segRowHTML(seg) {
       const live = seg.end === null;
       const triggerIcon = seg.trigger === "pause" ? "⏸ "
@@ -3346,6 +3538,12 @@
       const defeated = seg.defeated ? " 💀" : "";
       const dur = formatDuration(Math.round(segMs(seg) / 1000));
       const fullText = secondary ? `${primary} ${isNote ? `(from ${secondary})` : secondary}` : primary;
+      // Only a CLOSED segment can be retroactively split - the live one
+      // already has its own ✂️ Split button on the live line.
+      const retroChip = !live
+        ? `<span class="ctp-chip" data-retro-open="${seg.id}" title="Insert a retroactive split"
+             style="border:1px solid ${THEME.chipBorder}; cursor:pointer;">✂️</span>`
+        : "";
       return `
         <div data-anchor-seg="${seg.id}" style="padding:4px 0;">
           <div style="display:flex; align-items:center; gap:6px; font-size:11px;">
@@ -3355,8 +3553,10 @@
             </span>
             <span ${live ? `data-live-dur="${seg.id}"` : ""} style="opacity:0.85; font-variant-numeric:tabular-nums; flex-shrink:0;">${dur}</span>
             ${categoryChipHTML(seg)}
+            ${retroChip}
           </div>
           ${openCatSegId === seg.id ? categoryPickerHTML(seg) : ""}
+          ${retroSplitSegId === seg.id ? retroSplitPickerHTML(seg) : ""}
         </div>`;
     }
 
@@ -3474,7 +3674,10 @@
 
       if (!expanded) return `<div style="border-bottom:1px solid rgba(255,255,255,0.05);">${header}</div>`;
 
-      const children = visible.map((s) => segRowHTML(s)).join("");
+      // visible is chronological (oldest first) within a group, so
+      // visible[i-1] is always the older/prev side of the boundary between
+      // it and visible[i].
+      const children = visible.map((s, i) => (i > 0 ? boundaryDividerHTML(visible[i - 1], s) : "") + segRowHTML(s)).join("");
       return `
         <div style="border-bottom:1px solid rgba(255,255,255,0.05); background:#1b1b23;">
           ${header}
@@ -3588,6 +3791,8 @@
           else expandedGroups.add(key);
           openCatSegId = null;
           playerPickerSegId = null;
+          boundaryOpenId = null;
+          retroSplitSegId = null;
           renderPanel();
           if (expanding) {
             // renderPanel()'s own anchor-preserve logic keeps the header
@@ -3626,6 +3831,8 @@
           const attr = node.closest("[data-anchor-seg]") ? "data-anchor-seg" : "data-anchor-group";
           openCatSegId = opening ? id : null;
           playerPickerSegId = null;
+          boundaryOpenId = null;
+          retroSplitSegId = null;
           renderPanel();
           if (opening) scrollPickerIntoView(attr, id);
         });
@@ -3669,6 +3876,85 @@
           markSelectedSessionDirty();
           persist();
           toast(pick === "__default__" ? "Back to the default owner." : `Reassigned to ${ownerName(pick)}.`);
+          renderPanel();
+        });
+      });
+      host.querySelectorAll("[data-boundary-toggle]").forEach((node) => {
+        node.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const key = node.dataset.boundaryToggle;
+          const opening = boundaryOpenId !== key;
+          boundaryOpenId = opening ? key : null;
+          openCatSegId = null;
+          playerPickerSegId = null;
+          retroSplitSegId = null;
+          renderPanel();
+        });
+      });
+      host.querySelectorAll("[data-boundary-delta]").forEach((node) => {
+        node.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const [prevId, nextId, deltaStr] = node.dataset.boundaryDelta.split("|");
+          const prevSeg = findSegment(prevId);
+          const nextSeg = findSegment(nextId);
+          if (!prevSeg || !nextSeg) return;
+          const applied = adjustSegmentBoundary(prevSeg, nextSeg, Number(deltaStr) * 1000);
+          if (applied === 0) {
+            toast("Can't move the boundary any further - a segment can't shrink below 1s.");
+            return;
+          }
+          markSelectedSessionDirty();
+          persist();
+          renderPanel();
+        });
+      });
+      host.querySelectorAll("[data-retro-open]").forEach((node) => {
+        node.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const id = node.dataset.retroOpen;
+          const opening = retroSplitSegId !== id;
+          retroSplitSegId = opening ? id : null;
+          retroSplitDurationS = 15;
+          retroSplitFromEnd = true;
+          openCatSegId = null;
+          playerPickerSegId = null;
+          boundaryOpenId = null;
+          renderPanel();
+          if (opening) scrollPickerIntoView("data-anchor-seg", id);
+        });
+      });
+      host.querySelectorAll("[data-retro-delta]").forEach((node) => {
+        node.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const [segId, deltaStr] = node.dataset.retroDelta.split(":");
+          const seg = findSegment(segId);
+          if (!seg) return;
+          const maxS = Math.max(1, Math.floor((segMs(seg) - MIN_SEGMENT_MS) / 1000));
+          retroSplitDurationS = Math.min(maxS, Math.max(1, retroSplitDurationS + Number(deltaStr)));
+          renderPanel();
+        });
+      });
+      host.querySelectorAll("[data-retro-dir]").forEach((node) => {
+        node.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const [, isEndStr] = node.dataset.retroDir.split(":");
+          retroSplitFromEnd = isEndStr === "true";
+          renderPanel();
+        });
+      });
+      host.querySelectorAll("[data-retro-confirm]").forEach((node) => {
+        node.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const seg = findSegment(node.dataset.retroConfirm);
+          if (!seg) return;
+          const ok = insertRetroactiveSplit(seg, retroSplitDurationS * 1000, retroSplitFromEnd);
+          if (!ok) {
+            toast("Not enough room to split that off.");
+            return;
+          }
+          retroSplitSegId = null;
+          persist();
+          toast("Segment inserted - reassign it below if needed.");
           renderPanel();
         });
       });
