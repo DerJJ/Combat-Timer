@@ -164,6 +164,15 @@
   // side of a trade, nor a newly carved-off segment, is ever allowed to
   // shrink below this.
   const MIN_SEGMENT_MS = 1000;
+  // A segment can only be retroactively split if BOTH resulting pieces can
+  // meet MIN_SEGMENT_MS - i.e. it needs to be at least twice that long.
+  // Gates whether the ✂️ chip is even offered (segRowHTML()/groupHTML()'s
+  // single-segment row) - without this, a too-short segment would still
+  // show a seemingly valid "1s" option that insertRetroactiveSplit() would
+  // always reject.
+  function canRetroSplit(seg) {
+    return seg.end != null && segMs(seg) >= 2 * MIN_SEGMENT_MS;
+  }
   // Shifts the shared boundary between two adjacent, CLOSED segments by
   // deltaMs (positive = later) - trades time between two EXISTING segments,
   // never creates or destroys any. Clamped so neither side's own duration
@@ -1259,6 +1268,19 @@
         seg.end = boundary;
         segs.splice(idx + 1, 0, newSeg);
       } else {
+        // The new piece now sits FIRST chronologically, taking the position
+        // that used to structurally open this turn - it has to inherit
+        // whatever role seg's own trigger played there ("turn"/"resume"/
+        // "delay-resume" if seg WAS the group's/slot's opener, "split"/
+        // "backtrack" if it wasn't), or buildDisplayGroups()/buildTurnSlots()
+        // would misattribute it to whatever ran immediately before instead
+        // of treating it as part of this same turn - "split" alone (which
+        // never opens a group/slot) is only correct for the fromEnd branch,
+        // where the original opener stays in its original first position.
+        // The shrunk remainder becomes a plain "split" continuation, same
+        // as the live ✂️ button already produces.
+        newSeg.trigger = seg.trigger;
+        seg.trigger = "split";
         seg.start = boundary;
         segs.splice(idx, 0, newSeg);
       }
@@ -1821,7 +1843,7 @@
             </div>
           </div>`;
       }).join("");
-      return `<div style="margin-top:4px; padding-left:14px; border-left:2px solid rgba(255,255,255,0.08);">${rows}</div>`;
+      return `<div style="margin-top:4px; padding-left:14px; border-left:2px solid rgba(255,255,255,0.08) !important;">${rows}</div>`;
     }
 
     // Shared card chrome (see hard constraint #2) - the single place the
@@ -3538,9 +3560,10 @@
       const defeated = seg.defeated ? " 💀" : "";
       const dur = formatDuration(Math.round(segMs(seg) / 1000));
       const fullText = secondary ? `${primary} ${isNote ? `(from ${secondary})` : secondary}` : primary;
-      // Only a CLOSED segment can be retroactively split - the live one
-      // already has its own ✂️ Split button on the live line.
-      const retroChip = !live
+      // Only a CLOSED segment long enough for both resulting pieces to meet
+      // MIN_SEGMENT_MS can be retroactively split - the live one already
+      // has its own ✂️ Split button on the live line.
+      const retroChip = canRetroSplit(seg)
         ? `<span class="ctp-chip" data-retro-open="${seg.id}" title="Insert a retroactive split"
              style="border:1px solid ${THEME.chipBorder}; cursor:pointer;">✂️</span>`
         : "";
@@ -3584,6 +3607,14 @@
           ? ` <span style="opacity:0.45;">${isNote ? `(from ${escapeHtml(secondaryName)})` : escapeHtml(secondaryName)}</span>`
           : "";
         const fullText = secondaryName ? `${primaryName} ${isNote ? `(from ${secondaryName})` : secondaryName}` : primaryName;
+        // Same retroactive-split entry point segRowHTML() offers a
+        // multi-segment group's own children - a turn that never got split
+        // is still by far the most common shape in the list, so it needs
+        // this control too, not just turns that already have parts.
+        const retroChip = canRetroSplit(seg)
+          ? `<span class="ctp-chip" data-retro-open="${seg.id}" title="Insert a retroactive split"
+               style="border:1px solid ${THEME.chipBorder}; cursor:pointer;">✂️</span>`
+          : "";
         return `
           <div data-anchor-group="${g.key}" style="border-bottom:1px solid rgba(255,255,255,0.05); padding:6px 10px;">
             <div style="display:flex; align-items:center; gap:6px; font-size:11px;">
@@ -3595,8 +3626,10 @@
               </span>
               <span ${live ? `data-live-dur="${seg.id}"` : ""} style="font-variant-numeric:tabular-nums; flex-shrink:0; opacity:0.85;">${total}</span>
               ${categoryChipHTML(seg)}
+              ${retroChip}
             </div>
             ${openCatSegId === seg.id ? categoryPickerHTML(seg) : ""}
+            ${retroSplitSegId === seg.id ? retroSplitPickerHTML(seg) : ""}
           </div>`;
       }
 
@@ -3913,6 +3946,11 @@
           ev.stopPropagation();
           const id = node.dataset.retroOpen;
           const opening = retroSplitSegId !== id;
+          // A single-segment group's row carries data-anchor-group, not
+          // data-anchor-seg (see the [data-cat-open] handler above, same
+          // ambiguity) - the ✂️ chip lives there too now, so this has to
+          // resolve the same way or the scroll-into-view silently no-ops.
+          const attr = node.closest("[data-anchor-seg]") ? "data-anchor-seg" : "data-anchor-group";
           retroSplitSegId = opening ? id : null;
           retroSplitDurationS = 15;
           retroSplitFromEnd = true;
@@ -3920,7 +3958,7 @@
           playerPickerSegId = null;
           boundaryOpenId = null;
           renderPanel();
-          if (opening) scrollPickerIntoView("data-anchor-seg", id);
+          if (opening) scrollPickerIntoView(attr, id);
         });
       });
       host.querySelectorAll("[data-retro-delta]").forEach((node) => {
