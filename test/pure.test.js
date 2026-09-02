@@ -9,7 +9,8 @@ const {
   formatDuration, formatClock, formatArchiveLabel, escapeHtml,
   parseHexRgb, darkenHex, relLuminance, labelColorOn, hashToHex, hslToHex, pct,
   PC_ACTOR_TYPE, isPcActorType, hasCombatContext, resolvedOwner, isPlayerControlled,
-  isRealTurn, isTurnStart, segMs, defaultCategory,
+  isRealTurn, isTurnStart, opensDisplayGroup, segMs, defaultCategory,
+  MIN_SEGMENT_MS, canRetroSplit, adjustSegmentBoundary,
   MAX_BAR_ENTITIES, orderAndShade, capEntities, mergeAlienEntities,
   gaussianRandom, randomGaussianDurationMs,
 } = require("../foundry-combat-timer.user.js");
@@ -105,6 +106,81 @@ test("isTurnStart only fires for turn/resume", () => {
   assert.equal(isTurnStart({ trigger: "resume" }), true);
   assert.equal(isTurnStart({ trigger: "pause" }), false);
   assert.equal(isTurnStart({ trigger: "split" }), false);
+  assert.equal(isTurnStart({ trigger: "backtrack" }), false);
+  assert.equal(isTurnStart({ trigger: "delay-resume" }), false);
+});
+
+test("opensDisplayGroup is isTurnStart plus 'delay-resume', but not 'backtrack'", () => {
+  assert.equal(opensDisplayGroup({ trigger: "turn" }), true);
+  assert.equal(opensDisplayGroup({ trigger: "resume" }), true);
+  assert.equal(opensDisplayGroup({ trigger: "delay-resume" }), true);
+  assert.equal(opensDisplayGroup({ trigger: "backtrack" }), false);
+  assert.equal(opensDisplayGroup({ trigger: "split" }), false);
+  assert.equal(opensDisplayGroup({ trigger: "pause" }), false);
+});
+
+test("canRetroSplit requires a closed segment at least 2 * MIN_SEGMENT_MS long", () => {
+  assert.equal(canRetroSplit({ start: 0, end: null }), false); // still running
+  assert.equal(canRetroSplit({ start: 0, end: 2 * MIN_SEGMENT_MS - 1 }), false); // one ms short
+  assert.equal(canRetroSplit({ start: 0, end: 2 * MIN_SEGMENT_MS }), true); // exactly enough for both halves
+  assert.equal(canRetroSplit({ start: 0, end: 10_000 }), true);
+});
+
+test("adjustSegmentBoundary trades time between two adjacent closed segments, clamped to MIN_SEGMENT_MS on both sides", () => {
+  const prevSeg = { start: 0, end: 5000 };
+  const nextSeg = { start: 5000, end: 10_000 };
+  assert.equal(adjustSegmentBoundary(prevSeg, nextSeg, 2000), 2000);
+  assert.equal(prevSeg.end, 7000);
+  assert.equal(nextSeg.start, 7000);
+});
+
+test("adjustSegmentBoundary refuses a non-adjacent pair or a still-running segment", () => {
+  assert.equal(adjustSegmentBoundary({ start: 0, end: 4000 }, { start: 5000, end: 9000 }, 1000), 0); // gap between them
+  assert.equal(adjustSegmentBoundary({ start: 0, end: 5000 }, { start: 5000, end: null }, 1000), 0); // nextSeg still live
+  assert.equal(adjustSegmentBoundary(null, { start: 0, end: 1000 }, 1000), 0);
+});
+
+test("adjustSegmentBoundary clamps at the floor without ever overshooting past 0", () => {
+  const prevSeg = { start: 0, end: 5000 };
+  const nextSeg = { start: 5000, end: 10_000 };
+  // Only 4000ms of headroom before prevSeg hits MIN_SEGMENT_MS (1000ms).
+  assert.equal(adjustSegmentBoundary(prevSeg, nextSeg, -10_000), -4000);
+  assert.equal(prevSeg.end, 1000);
+  assert.equal(nextSeg.start, 1000);
+  // Already at the floor - any further shrink is refused outright.
+  assert.equal(adjustSegmentBoundary(prevSeg, nextSeg, -1), 0);
+});
+
+// Regression test for a sign-reversal bug: when a side is ALREADY shorter
+// than MIN_SEGMENT_MS (legitimate for ordinary tracking - MIN_SEGMENT_MS is
+// only enforced going forward, by this function itself - a quick split or an
+// instant defeated-NPC skip can easily be under 1s already), clicking the
+// button that would shrink that side further used to silently move the
+// boundary in the OPPOSITE direction instead of just refusing the move.
+test("adjustSegmentBoundary never reverses the sign of the requested delta when a side is already under MIN_SEGMENT_MS", () => {
+  // prevSeg is already only 500ms (below the 1000ms floor).
+  const prevSeg = { start: 0, end: 500 };
+  const nextSeg = { start: 500, end: 60_000 };
+  // Clicking "-5s" (shrink prevSeg further) must be refused (0), not flipped
+  // into growing prevSeg instead.
+  assert.equal(adjustSegmentBoundary(prevSeg, nextSeg, -5000), 0);
+  assert.equal(prevSeg.end, 500); // unchanged
+  assert.equal(nextSeg.start, 500); // unchanged
+  // Growing the already-too-short prevSeg (fixing it) still works normally.
+  assert.equal(adjustSegmentBoundary(prevSeg, nextSeg, 5000), 5000);
+  assert.equal(prevSeg.end, 5500);
+
+  // Symmetric case: nextSeg is the one already under the floor.
+  const prevSeg2 = { start: 0, end: 60_000 };
+  const nextSeg2 = { start: 60_000, end: 60_500 };
+  // Clicking "+5s" (shrink nextSeg further via a positive delta) must be
+  // refused, not flipped into shrinking prevSeg instead.
+  assert.equal(adjustSegmentBoundary(prevSeg2, nextSeg2, 5000), 0);
+  assert.equal(prevSeg2.end, 60_000);
+  assert.equal(nextSeg2.start, 60_000);
+  // Shrinking prevSeg to grow the already-too-short nextSeg still works.
+  assert.equal(adjustSegmentBoundary(prevSeg2, nextSeg2, -5000), -5000);
+  assert.equal(nextSeg2.start, 55_000);
 });
 
 test("segMs uses the explicit end when present", () => {

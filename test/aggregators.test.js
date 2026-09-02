@@ -55,6 +55,78 @@ test("buildTurnSlots: an 'ignore' segment breaks the current slot without joinin
   assert.deepEqual(slots[1].segments.map((s) => s.id), ["c"]);
 });
 
+test("buildTurnSlots: 'delay-resume' reattaches to the same combatant's own earlier slot, not whatever's currently open", () => {
+  const segs = [
+    seg({ id: "a-announce", combatantId: "pc1", ownerId: "p1", trigger: "turn", start: 0, end: 100, round: 1 }),
+    seg({ id: "b-turn", combatantId: "pc2", ownerId: "p2", trigger: "turn", start: 100, end: 5000, round: 1 }),
+    seg({ id: "a-resume", combatantId: "pc1", ownerId: "p1", trigger: "delay-resume", start: 5000, end: 5500, round: 1 }),
+  ];
+  const slots = buildTurnSlots(segs);
+  assert.equal(slots.length, 2); // NOT 3 - the resume reattaches instead of opening its own slot
+  assert.equal(slots[0].designatedOwner, "p1");
+  assert.deepEqual(slots[0].segments.map((s) => s.id), ["a-announce", "a-resume"]); // joined p1's own slot, not p2's
+  assert.equal(slots[0].end, 5500); // extended to the resume's own end
+  assert.equal(slots[1].designatedOwner, "p2");
+  assert.equal(slots[1].end, 5000); // p2's slot untouched by p1's resume
+});
+
+// Regression test: "backtrack" (a GM revisiting an already-finished turn to
+// fix a mistake) used to fall through to the generic "absorb into whatever
+// slot is currently last open" branch, same as any other continuation -
+// which is wrong specifically for backtrack, since "whatever's last open"
+// can easily belong to a completely different combatant.
+test("buildTurnSlots: 'backtrack' reattaches to the revisited combatant's own earlier slot, not whatever's currently open", () => {
+  const segs = [
+    seg({ id: "alice-turn", combatantId: "pc-alice", ownerId: "alice", trigger: "turn", start: 0, end: 1000, round: 2 }),
+    seg({ id: "bob-turn", combatantId: "pc-bob", ownerId: "bob", trigger: "turn", start: 1000, end: 4000, round: 2 }),
+    // GM navigates back to Alice by mistake - her own initiative never
+    // changed (that classification happens in switchTurn(), not tested
+    // here - buildTurnSlots() only cares about the trigger already assigned).
+    seg({ id: "alice-backtrack", combatantId: "pc-alice", ownerId: "alice", trigger: "backtrack", start: 4000, end: 4200, round: 2 }),
+  ];
+  const slots = buildTurnSlots(segs);
+  assert.equal(slots.length, 2);
+  assert.equal(slots[0].designatedOwner, "alice");
+  assert.deepEqual(slots[0].segments.map((s) => s.id), ["alice-turn", "alice-backtrack"]);
+  assert.equal(slots[0].end, 4200); // NOT bob's slot stretched to include this
+  assert.equal(slots[1].designatedOwner, "bob");
+  assert.equal(slots[1].end, 4000); // bob's own slot untouched
+  assert.deepEqual(slots[1].segments.map((s) => s.id), ["bob-turn"]);
+});
+
+test("buildTurnSlots: an 'ignore' gap clears pending delay/backtrack reattachment, same as it breaks an ordinary slot", () => {
+  const segs = [
+    seg({ id: "a-announce", combatantId: "pc1", ownerId: "p1", trigger: "turn", start: 0, end: 100, round: 1 }),
+    seg({ id: "gap", combatantId: "pc1", ownerId: "p1", category: "ignore", trigger: "pause", start: 100, end: 200, round: 1 }),
+    seg({ id: "a-resume", combatantId: "pc1", ownerId: "p1", trigger: "delay-resume", start: 200, end: 300, round: 1 }),
+  ];
+  const slots = buildTurnSlots(segs);
+  assert.equal(slots.length, 2); // the resume opens its OWN slot instead of reattaching across the ignored gap
+  assert.deepEqual(slots[0].segments.map((s) => s.id), ["a-announce"]);
+  assert.deepEqual(slots[1].segments.map((s) => s.id), ["a-resume"]);
+});
+
+// Regression test: reattachment used to be tracked in a single map cleared
+// whenever "the previous segment's round differs from this one" - but a
+// backtrack/delay-resume segment can itself carry an EARLIER round than its
+// chronological neighbors (a GM can navigate back a full round, not just
+// within one), which wiped out an unrelated, still-relevant round's entry.
+test("buildTurnSlots: reattachment is keyed by round, so a backtrack segment carrying an earlier round doesn't disrupt a later round's own delay tracking", () => {
+  const segs = [
+    // Round 2: p1 delays.
+    seg({ id: "r2-announce", combatantId: "pc1", ownerId: "p1", trigger: "turn", start: 0, end: 100, round: 2 }),
+    seg({ id: "r2-other", combatantId: "pc2", ownerId: "p2", trigger: "turn", start: 100, end: 200, round: 2 }),
+    // GM briefly backtracks a FULL ROUND to round 1 to fix something unrelated.
+    seg({ id: "r1-backtrack", combatantId: "pc3", ownerId: "p3", trigger: "backtrack", start: 200, end: 250, round: 1 }),
+    // p1's delayed turn resolves, still round 2.
+    seg({ id: "r2-resume", combatantId: "pc1", ownerId: "p1", trigger: "delay-resume", start: 250, end: 350, round: 2 }),
+  ];
+  const slots = buildTurnSlots(segs);
+  const p1Slot = slots.find((s) => s.designatedOwner === "p1");
+  assert.deepEqual(p1Slot.segments.map((s) => s.id), ["r2-announce", "r2-resume"]);
+  assert.equal(p1Slot.end, 350);
+});
+
 test("sessionTotalMs subtracts ignored time without shrinking the span otherwise", () => {
   const segs = [
     seg({ start: 0, end: 1000, category: "player" }),
@@ -266,6 +338,27 @@ test("funFactsStats: longest/shortest turn, slowest average, and longest wait co
   assert.equal(facts.avgWaitMs, 1000); // only one player this session
   assert.equal(facts.quickestReaction, null); // gob1's turn (t2) is unclaimed - no out-of-turn credit anywhere here
   assert.equal(facts.mostReactions, null);
+});
+
+// Regression test: longest/shortest turn used to sum every category-eligible
+// segment in a slot regardless of who it's actually credited to - so a
+// segment reassigned to a DIFFERENT player mid-turn (still category
+// "player", still chronologically inside the original owner's slot) would
+// inflate the original owner's turn length with time that isn't really
+// theirs (it's the reassigned player's own out-of-turn credit instead).
+test("funFactsStats: a segment reassigned to a different player within a slot doesn't count toward the slot owner's longest/shortest turn", () => {
+  const segs = [
+    seg({ id: "p1-turn", combatantId: "pc1", ownerId: "p1", trigger: "turn", start: 0, end: 1000, round: 1 }),
+    // Split off mid-turn and reassigned to p2 (e.g. an Attack of
+    // Opportunity) - still nested inside p1's own turn slot chronologically.
+    seg({ id: "aoo-to-p2", combatantId: "pc1", ownerId: "p1", overrideOwnerId: "p2", trigger: "split", start: 1000, end: 6000, round: 1 }),
+  ];
+  const facts = funFactsStats(segs);
+  // p1's real turn is only the first 1000ms - the 5000ms reassigned to p2
+  // must not count toward p1's longest/shortest turn just because it
+  // happened inside p1's own slot.
+  assert.deepEqual(facts.longestTurn, { ownerId: "p1", ms: 1000 });
+  assert.deepEqual(facts.shortestTurn, { ownerId: "p1", ms: 1000 });
 });
 
 // A monster's turn with three sub-segments reassigned to two different

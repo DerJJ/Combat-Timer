@@ -173,6 +173,13 @@
   function canRetroSplit(seg) {
     return seg.end != null && segMs(seg) >= 2 * MIN_SEGMENT_MS;
   }
+  // The largest duration (in whole seconds) retroSplitPickerHTML()'s
+  // stepper can offer for this segment - the other side always keeps at
+  // least MIN_SEGMENT_MS. Shared by the picker's own display and the
+  // [data-retro-delta] handler's clamp so the two can never drift apart.
+  function retroSplitMaxS(seg) {
+    return Math.max(1, Math.floor((segMs(seg) - MIN_SEGMENT_MS) / 1000));
+  }
   // Shifts the shared boundary between two adjacent, CLOSED segments by
   // deltaMs (positive = later) - trades time between two EXISTING segments,
   // never creates or destroys any. Clamped so neither side's own duration
@@ -183,7 +190,17 @@
     if (prevSeg.end !== nextSeg.start) return 0; // not actually contiguous
     const prevDur = prevSeg.end - prevSeg.start;
     const nextDur = nextSeg.end - nextSeg.start;
-    const clamped = Math.max(-(prevDur - MIN_SEGMENT_MS), Math.min(nextDur - MIN_SEGMENT_MS, deltaMs));
+    // MIN_SEGMENT_MS is only enforced going forward, by this function - a
+    // segment from ordinary tracking (a quick split, an instant defeated-NPC
+    // skip) can already be shorter than it. Clamping the two bounds to 0
+    // (rather than leaving them signed) is what keeps that case sane: a side
+    // that's already too short can still be grown (fixing it), but can never
+    // be shrunk further - without the Math.min(0, ...)/Math.max(0, ...), an
+    // already-negative (prevDur - MIN) bound flips positive and the clamp
+    // below can silently reverse the sign of the click that triggered it.
+    const minDelta = Math.min(0, -(prevDur - MIN_SEGMENT_MS));
+    const maxDelta = Math.max(0, nextDur - MIN_SEGMENT_MS);
+    const clamped = Math.max(minDelta, Math.min(maxDelta, deltaMs));
     if (clamped === 0) return 0;
     prevSeg.end += clamped;
     nextSeg.start += clamped;
@@ -223,11 +240,14 @@
     const primaryIdx = items.findIndex(isPrimary);
     const primary = primaryIdx >= 0 ? items[primaryIdx] : items[items.length - 1];
     const ordered = [...items.filter((it) => it !== primary), primary];
-    // Raised from 0.45 - with capEntities() no longer applied to the GM bar
-    // (monsters are never merged away, see buildGmBarSegments()), a bar can
+    // Raised from 0.45 to 0.6 by request, applying to every caller - most
+    // relevant to buildGmBarSegments() now that it no longer runs through
+    // capEntities() (monsters are never merged away), so a bar can
     // legitimately carry many entities; keeping the darkest one closer to
     // full brightness leaves more of the range usable instead of crushing
-    // most entities toward a muddy, hard-to-tell-apart floor.
+    // most entities toward a muddy, hard-to-tell-apart floor. Still-capped
+    // callers (buildPlayerBarRows(), buildGmOverheadContent()) trade a
+    // little contrast for the same reason, on the same explicit ask.
     const minShade = 0.6;
     return ordered.map((item, i) => ({
       item,
@@ -235,9 +255,10 @@
     }));
   }
   // Caps how many entities a single bar splits into. orderAndShade() spreads
-  // shades from 0.45 to 1.0 across however many items it gets - past four or
-  // five, neighbouring shades differ by so little that the bar reads as one
-  // smear, and minLabelPct suppresses most of the labels anyway. Everything
+  // shades from minShade to 1.0 across however many items it gets - past
+  // four or five, neighbouring shades differ by so little that the bar
+  // reads as one smear, and minLabelPct suppresses most of the labels
+  // anyway. Everything
   // past the cap is merged into a single "+N more" item placed first, so it
   // takes the darkest shade at the far left and the named entities keep the
   // bright end. Sums every numeric field the two callers use.
@@ -393,35 +414,41 @@
   function buildTurnSlots(segs) {
     const slots = [];
     let afterIgnored = false;
-    let currentRound; // sentinel (undefined) so the very first segment always resets the map below
-    // Each combatant's own most recent slot THIS round - lets a
-    // "delay-resume" segment (see switchTurn()) reattach to the turn it's
-    // actually completing instead of opening a new one or bleeding into
-    // whatever's currently open, which could belong to someone else
-    // entirely. Cleared on every round boundary since a delay never spans
-    // rounds - "later this round" is the whole mechanic.
-    const openSlotByCombatant = new Map();
+    // Each combatant's own most recent slot, keyed by "combatantId:round" -
+    // lets a "backtrack" or "delay-resume" segment (see switchTurn()) reattach
+    // to the turn it's actually continuing/completing, instead of bleeding
+    // into whatever slot merely happens to be last-open, which can easily
+    // belong to a completely different combatant (a GM revisiting Alice's
+    // already-finished turn while Bob's turn is currently running must not
+    // stretch Bob's slot.end, or credit Alice's own time as her own
+    // "out-of-turn" redirect just because it landed in Bob's slot).
+    // Keyed by round rather than cleared on a round boundary: a
+    // "backtrack"/"delay-resume" segment can itself carry an EARLIER round
+    // than its chronological neighbors (the GM can navigate back a full
+    // round, not just within one), so "did the last segment's round change"
+    // is not a safe signal for "we've moved on and this entry is stale."
+    const openSlotByKey = new Map();
     for (const seg of segs) {
       if (seg.category === "ignore") {
         // A wall-clock gap someone manually marked as not real time (e.g.
         // the session resumed days later) - never becomes part of any
-        // slot, and never lets one slot span across it either.
+        // slot, never lets one slot span across it, and - same reasoning -
+        // never lets a pending delay/backtrack reattach across it either.
         afterIgnored = true;
+        openSlotByKey.clear();
         continue;
       }
-      if (seg.round !== currentRound) {
-        currentRound = seg.round;
-        openSlotByCombatant.clear();
-      }
-      if (seg.trigger === "delay-resume" && seg.combatantId && openSlotByCombatant.has(seg.combatantId)) {
-        // Not a new turn - this combatant delayed earlier in the round and
-        // is now taking the turn they held open. Extend the slot they
-        // already have: this segment still counts as in-turn time (it's
-        // matched against the same designatedOwner in perCombatantStats()),
-        // and the slot's end - what turnWindowStats()/betweenTurnStats()
-        // measure turn-to-turn gaps from - becomes THIS segment's end, not
-        // the announcement's.
-        const slot = openSlotByCombatant.get(seg.combatantId);
+      const key = seg.combatantId != null && seg.round != null ? `${seg.combatantId}:${seg.round}` : null;
+      if ((seg.trigger === "delay-resume" || seg.trigger === "backtrack") && key && openSlotByKey.has(key)) {
+        // Not a new turn - this combatant either delayed earlier in the
+        // round and is now taking the turn they held open, or is being
+        // revisited to correct a mistake. Extend the slot they already
+        // have: this segment still counts as in-turn time (it's matched
+        // against the same designatedOwner in perCombatantStats()), and the
+        // slot's end - what turnWindowStats()/betweenTurnStats() measure
+        // turn-to-turn gaps from - becomes THIS segment's end, not
+        // whichever segment last extended it.
+        const slot = openSlotByKey.get(key);
         slot.end = seg.end ?? Date.now();
         slot.segments.push(seg);
         afterIgnored = false;
@@ -430,7 +457,7 @@
       if (!slots.length || isTurnStart(seg) || afterIgnored) {
         const slot = { designatedOwner: seg.ownerId ?? null, start: seg.start, end: seg.end ?? Date.now(), segments: [seg] };
         slots.push(slot);
-        if (seg.combatantId) openSlotByCombatant.set(seg.combatantId, slot);
+        if (key) openSlotByKey.set(key, slot);
       } else {
         const slot = slots[slots.length - 1];
         slot.end = seg.end ?? Date.now();
@@ -575,20 +602,27 @@
   // actually reacting quickly.
   function funFactsStats(segs) {
     const { byOwner } = ownTurnSlotsByOwner(segs);
+    // Computed once, up front, and reused below (also by the reaction pass
+    // further down) - lastLiveOwnerByCombatant() recomputes from segs, so
+    // there's no reason to call it twice.
+    const lastLiveOwner = lastLiveOwnerByCombatant(segs);
     let longestTurn = null, shortestTurn = null;
     for (const [ownerId, list] of byOwner) {
       for (const slot of list) {
         // slot.end - slot.start would include EVERY segment absorbed into
-        // the slot, regardless of category - a chunk manually recategorized
-        // "team" (shared/group time, not this player's own turn) would
-        // inflate "longest turn" for whoever's slot it happened to fall in.
-        // Sum only the segments that actually count as this player's own
-        // credited time instead - same category/context filter
-        // perCombatantStats()/turnWindowStats() already use for "real
-        // in-turn time" - so team time is excluded here too, consistent
-        // with how it's excluded from every other per-player total.
+        // the slot, regardless of category or who it's actually credited
+        // to - a chunk manually recategorized "team" (shared/group time,
+        // not this player's own turn), or one reassigned to a DIFFERENT
+        // player entirely (e.g. an AoO credited elsewhere during this
+        // slot), would inflate "longest turn" for whoever's slot it
+        // happened to land in. Sum only the segments that actually count as
+        // THIS owner's own credited time instead - same
+        // category/context/effectiveOwner filter perCombatantStats() uses
+        // to decide a segment is this owner's inTurnMs, not just the
+        // category/context half of it.
         const ms = slot.segments.reduce((sum, s) => (
-          (s.category === "player" || s.category === "gm") && hasCombatContext(s) ? sum + segMs(s) : sum
+          (s.category === "player" || s.category === "gm") && hasCombatContext(s) && effectiveOwner(s, lastLiveOwner) === ownerId
+            ? sum + segMs(s) : sum
         ), 0);
         if (!longestTurn || ms > longestTurn.ms) longestTurn = { ownerId, ms };
         if (!shortestTurn || ms < shortestTurn.ms) shortestTurn = { ownerId, ms };
@@ -609,7 +643,6 @@
     }
     const avgWaitMs = waitCount ? waitSum / waitCount : 0;
 
-    const lastLiveOwner = lastLiveOwnerByCombatant(segs);
     let quickestReaction = null;
     const reactionCounts = new Map();
     for (const slot of buildTurnSlots(segs)) {
@@ -1246,21 +1279,18 @@
       const idx = segs.indexOf(seg);
       if (idx === -1) return false;
       const boundary = fromEnd ? seg.end - clamped : seg.start + clamped;
+      // Spread seg itself (like splitCurrentSegment()'s carryOver) rather
+      // than hand-listing its fields - makeSegment()'s whole point is that
+      // a field added to the Segment shape later only needs updating in one
+      // place. Hand-listing here already needed a second update the moment
+      // `initiative` was added; the next field would silently default to
+      // missing instead of copying from seg, with no error.
       const newSeg = makeSegment({
+        ...seg,
         id: uid(),
         start: fromEnd ? boundary : seg.start,
         end: fromEnd ? seg.end : boundary,
         trigger: "split",
-        combatId: seg.combatId,
-        round: seg.round,
-        turnIndex: seg.turnIndex,
-        combatantId: seg.combatantId,
-        combatantName: seg.combatantName,
-        actorId: seg.actorId,
-        actorType: seg.actorType,
-        ownerId: seg.ownerId,
-        initiative: seg.initiative,
-        defeated: seg.defeated,
         overrideOwnerId: null,
         category: defaultCategory("split", seg, seg.ownerId, ui.setupPauseThresholdMs),
       });
@@ -2594,6 +2624,19 @@
     let retroSplitSegId = null;         // which segment has its retroactive-split stepper open
     let retroSplitDurationS = 15;       // current stepper value (seconds) for whichever retro-split is open
     let retroSplitFromEnd = true;       // true = carve the new segment off the end (default), false = off the start
+    // The four segment-row pickers (category, player-reassignment, boundary
+    // trade, retroactive split) are mutually exclusive - opening one should
+    // always close the others. Centralized here rather than duplicating the
+    // same 4-line reset at every open-handler: a handler that forgot to
+    // reset one of these let two pickers render open at once (harmless
+    // today only because every open-handler happened to reset all of them
+    // by hand - a fragile invariant to rely on as more pickers get added).
+    function closeAllPickers() {
+      openCatSegId = null;
+      playerPickerSegId = null;
+      boundaryOpenId = null;
+      retroSplitSegId = null;
+    }
     let menuOpen = false;               // the ⋯ overflow menu
     let postMenuOpen = false;           // the "Post report" dropdown
     let postMenuPicking = null;         // null | "recent" | "campaign" - which window picker the post-menu is showing instead of the report list
@@ -3120,8 +3163,7 @@
       el.querySelector('[data-session="current"]').addEventListener("click", () => {
         selectedSession = "current";
         archivePickerOpen = false;
-        openCatSegId = null;
-        playerPickerSegId = null;
+        closeAllPickers();
         expandedGroups = new Set();
         liveGroupsSeeded = new Set();
         renderPanel();
@@ -3162,8 +3204,7 @@
         node.addEventListener("click", () => {
           selectedSession = node.dataset.archivePick;
           archivePickerOpen = false;
-          openCatSegId = null;
-          playerPickerSegId = null;
+          closeAllPickers();
           expandedGroups = new Set();
           liveGroupsSeeded = new Set();
           renderPanel();
@@ -3526,7 +3567,7 @@
     // retroactive equivalent of the live ✂️ Split button, for a reaction (or
     // similar) noticed only after the tracker already moved on.
     function retroSplitPickerHTML(seg) {
-      const maxS = Math.max(1, Math.floor((segMs(seg) - MIN_SEGMENT_MS) / 1000));
+      const maxS = retroSplitMaxS(seg);
       const durationS = Math.min(retroSplitDurationS, maxS);
       const dirChip = (label, isEnd) => {
         const active = retroSplitFromEnd === isEnd;
@@ -3822,10 +3863,7 @@
           const expanding = !expandedGroups.has(key);
           if (expandedGroups.has(key)) expandedGroups.delete(key);
           else expandedGroups.add(key);
-          openCatSegId = null;
-          playerPickerSegId = null;
-          boundaryOpenId = null;
-          retroSplitSegId = null;
+          closeAllPickers();
           renderPanel();
           if (expanding) {
             // renderPanel()'s own anchor-preserve logic keeps the header
@@ -3862,10 +3900,8 @@
           const id = node.dataset.catOpen;
           const opening = openCatSegId !== id;
           const attr = node.closest("[data-anchor-seg]") ? "data-anchor-seg" : "data-anchor-group";
-          openCatSegId = opening ? id : null;
-          playerPickerSegId = null;
-          boundaryOpenId = null;
-          retroSplitSegId = null;
+          closeAllPickers();
+          if (opening) openCatSegId = id;
           renderPanel();
           if (opening) scrollPickerIntoView(attr, id);
         });
@@ -3881,15 +3917,15 @@
             // can go to somebody other than the technical owner.
             const opening = playerPickerSegId !== seg.id;
             const attr = node.closest("[data-anchor-seg]") ? "data-anchor-seg" : "data-anchor-group";
-            playerPickerSegId = opening ? seg.id : null;
+            closeAllPickers();
+            if (opening) playerPickerSegId = seg.id;
             renderPanel();
             if (opening) scrollPickerIntoView(attr, seg.id);
             return;
           }
           seg.category = cat;
           seg.overrideOwnerId = null;
-          playerPickerSegId = null;
-          openCatSegId = null;
+          closeAllPickers();
           markSelectedSessionDirty();
           persist();
           toast(`Marked as ${CATEGORY_META[cat].label}.`);
@@ -3904,8 +3940,7 @@
           const pick = node.dataset.ownerPick;
           seg.category = "player";
           seg.overrideOwnerId = pick === "__default__" ? null : pick;
-          playerPickerSegId = null;
-          openCatSegId = null;
+          closeAllPickers();
           markSelectedSessionDirty();
           persist();
           toast(pick === "__default__" ? "Back to the default owner." : `Reassigned to ${ownerName(pick)}.`);
@@ -3917,10 +3952,8 @@
           ev.stopPropagation();
           const key = node.dataset.boundaryToggle;
           const opening = boundaryOpenId !== key;
-          boundaryOpenId = opening ? key : null;
-          openCatSegId = null;
-          playerPickerSegId = null;
-          retroSplitSegId = null;
+          closeAllPickers();
+          if (opening) boundaryOpenId = key;
           renderPanel();
         });
       });
@@ -3951,12 +3984,10 @@
           // ambiguity) - the ✂️ chip lives there too now, so this has to
           // resolve the same way or the scroll-into-view silently no-ops.
           const attr = node.closest("[data-anchor-seg]") ? "data-anchor-seg" : "data-anchor-group";
-          retroSplitSegId = opening ? id : null;
+          closeAllPickers();
+          if (opening) retroSplitSegId = id;
           retroSplitDurationS = 15;
           retroSplitFromEnd = true;
-          openCatSegId = null;
-          playerPickerSegId = null;
-          boundaryOpenId = null;
           renderPanel();
           if (opening) scrollPickerIntoView(attr, id);
         });
@@ -3967,7 +3998,7 @@
           const [segId, deltaStr] = node.dataset.retroDelta.split(":");
           const seg = findSegment(segId);
           if (!seg) return;
-          const maxS = Math.max(1, Math.floor((segMs(seg) - MIN_SEGMENT_MS) / 1000));
+          const maxS = retroSplitMaxS(seg);
           retroSplitDurationS = Math.min(maxS, Math.max(1, retroSplitDurationS + Number(deltaStr)));
           renderPanel();
         });
@@ -4152,7 +4183,8 @@
       formatDuration, formatClock, formatArchiveLabel, escapeHtml,
       parseHexRgb, darkenHex, relLuminance, labelColorOn, hashToHex, hslToHex, pct,
       PC_ACTOR_TYPE, isPcActorType, hasCombatContext, resolvedOwner, isPlayerControlled,
-      isRealTurn, isTurnStart, segMs, defaultCategory,
+      isRealTurn, isTurnStart, opensDisplayGroup, segMs, defaultCategory,
+      MIN_SEGMENT_MS, canRetroSplit, adjustSegmentBoundary,
       MAX_BAR_ENTITIES, orderAndShade, capEntities, mergeAlienEntities,
       gaussianRandom, randomGaussianDurationMs,
       lastLiveOwnerByCombatant, effectiveOwner, npcAggregate, categoryTotals,
