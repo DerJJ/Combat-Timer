@@ -9,7 +9,7 @@ const {
   formatDuration, formatClock, formatArchiveLabel, escapeHtml,
   parseHexRgb, darkenHex, relLuminance, labelColorOn, hashToHex, hslToHex, pct,
   PC_ACTOR_TYPE, isPcActorType, hasCombatContext, resolvedOwner, isPlayerControlled,
-  isRealTurn, isTurnStart, opensDisplayGroup, segMs, defaultCategory,
+  isRealTurn, isTurnStart, opensDisplayGroup, segMs, defaultCategory, isQuickTurnCorrection,
   MIN_SEGMENT_MS, canRetroSplit, adjustSegmentBoundary,
   MAX_BAR_ENTITIES, orderAndShade, capEntities, mergeAlienEntities,
   gaussianRandom, randomGaussianDurationMs,
@@ -117,6 +117,19 @@ test("opensDisplayGroup is isTurnStart plus 'delay-resume', but not 'backtrack'"
   assert.equal(opensDisplayGroup({ trigger: "backtrack" }), false);
   assert.equal(opensDisplayGroup({ trigger: "split" }), false);
   assert.equal(opensDisplayGroup({ trigger: "pause" }), false);
+});
+
+test("isQuickTurnCorrection: true only when initiative is unchanged AND the episode started recently", () => {
+  const priorThisRound = { start: 100_000, initiative: 12 };
+  // Both conditions met - a quick, accidental turn-order fumble.
+  assert.equal(isQuickTurnCorrection(priorThisRound, 12, 102_000, 5000), true); // 2s elapsed, initiative same
+  // Too much time has passed - treat as a genuine backtrack instead.
+  assert.equal(isQuickTurnCorrection(priorThisRound, 12, 106_000, 5000), false);
+  // Initiative changed - a genuine PF2e reorder, never a "quick correction"
+  // regardless of how little time passed.
+  assert.equal(isQuickTurnCorrection(priorThisRound, 99, 100_500, 5000), false);
+  // No prior segment this round at all - nothing to correct.
+  assert.equal(isQuickTurnCorrection(null, 12, 100_500, 5000), false);
 });
 
 test("canRetroSplit requires a closed segment at least 2 * MIN_SEGMENT_MS long", () => {

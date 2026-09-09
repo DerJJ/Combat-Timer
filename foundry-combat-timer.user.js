@@ -159,26 +159,39 @@
     return (seg.end ?? Date.now()) - seg.start;
   }
 
-  // Floor for any manual time-editing operation (boundary trade or
-  // retroactive split, see the segment-list "⋯"/"✂️" controls) - neither
-  // side of a trade, nor a newly carved-off segment, is ever allowed to
-  // shrink below this.
+  // A GM and a player both clicking "next turn" within a moment of each
+  // other skips a combatant entirely, and the GM usually catches and
+  // reverts it within a few seconds - landing back on that combatant would
+  // otherwise classify as "backtrack" (see switchTurn()), with its own
+  // segment, its own row in the list, its own reattachment bookkeeping, for
+  // something that was never really a second turn at all. True only when
+  // nothing was genuinely reordered (initiative unchanged - a real PF2e
+  // reorder, defeat or Delay, always changes it) AND the whole episode
+  // started less than `thresholdMs` ago. A slower revisit, or one where the
+  // combatant WAS actually reordered, still goes through the normal
+  // "backtrack"/"delay-resume" classification untouched - only a fast,
+  // nothing-actually-changed revisit is treated as pure noise.
+  function isQuickTurnCorrection(priorThisRound, newInitiative, nowMs, thresholdMs) {
+    return !!priorThisRound
+      && priorThisRound.initiative === newInitiative
+      && (nowMs - priorThisRound.start) < thresholdMs;
+  }
+
+  // Floor for any manual time-editing operation (boundary trade, a
+  // timeline-carved segment, or a merge - see the segment-list's "⋯"
+  // control and its cut/merge timeline) - neither side of a trade, a newly
+  // carved-off segment, nor a merge partner, is ever allowed to shrink
+  // below this.
   const MIN_SEGMENT_MS = 1000;
   // A segment can only be retroactively split if BOTH resulting pieces can
   // meet MIN_SEGMENT_MS - i.e. it needs to be at least twice that long.
-  // Gates whether the ✂️ chip is even offered (segRowHTML()/groupHTML()'s
-  // single-segment row) - without this, a too-short segment would still
-  // show a seemingly valid "1s" option that insertRetroactiveSplit() would
-  // always reject.
+  // Still exported/tested as a pure predicate (see the module.exports block
+  // at the end of this file) even though the segment list itself no longer
+  // gates a dedicated chip on it directly - the same floor is what makes a
+  // timeline click/drag fail gracefully (via insertRetroactiveSplit()'s own
+  // internal clamp) rather than silently producing a sub-1s sliver.
   function canRetroSplit(seg) {
     return seg.end != null && segMs(seg) >= 2 * MIN_SEGMENT_MS;
-  }
-  // The largest duration (in whole seconds) retroSplitPickerHTML()'s
-  // stepper can offer for this segment - the other side always keeps at
-  // least MIN_SEGMENT_MS. Shared by the picker's own display and the
-  // [data-retro-delta] handler's clamp so the two can never drift apart.
-  function retroSplitMaxS(seg) {
-    return Math.max(1, Math.floor((segMs(seg) - MIN_SEGMENT_MS) / 1000));
   }
   // Shifts the shared boundary between two adjacent, CLOSED segments by
   // deltaMs (positive = later) - trades time between two EXISTING segments,
@@ -950,6 +963,54 @@
       danger: "#e79a9a",        // destructive menu item text
     };
 
+    // ---- Panel UI state ----------------------------------------------------
+    // Everything below is pure presentation state. None of it is part of the
+    // tracked data, and none of it is stored in the tracking blob - it lives
+    // under its own localStorage key so a corrupt/absent UI state can never
+    // take session data down with it. Declared this early (rather than down
+    // near the rest of the panel-building code, where it used to sit) because
+    // reconcileWithLiveState() - called further down, before init() reaches
+    // that old spot - can open a fresh segment via openSegment(), which reads
+    // ui.setupPauseThresholdMs through defaultCategory(). `ui` being a `let`
+    // declared *after* that call used to throw "Cannot access 'ui' before
+    // initialization" (a TDZ error) on any reload where the persisted state
+    // didn't match Foundry's actual live state - the ordinary case
+    // reconcileWithLiveState() exists to handle, not a rare one.
+    function uiStorageKey() {
+      return `ctp-ui-${game.world?.id ?? "default"}-${game.user?.id ?? "default"}`;
+    }
+    const UI_DEFAULTS = {
+      left: null, top: 60, panelWidth: 300, segHeight: 240, summaryOpen: false, maxArchivedSessions: 10,
+      // Shared "this is noise, not real tracked time" floor for two
+      // otherwise-unrelated situations: a pause this short (toggle lag, a
+      // misclick - closeSegment()) folds into whatever ran right before it;
+      // a turn-order correction this quick (switchTurn(), see
+      // isQuickTurnCorrection()) discards the whole confused episode
+      // instead of recording it as its own "backtrack" segment. One shared
+      // setting/stepper rather than two, since both describe the same idea
+      // at the same rough timescale.
+      shortMergeThresholdMs: 3000,
+      setupPauseThresholdMs: SETUP_PAUSE_THRESHOLD_MS,
+    };
+    // Past this, each further +5 step needs an explicit confirm - each
+    // archived session is its own localStorage key, so a very high cap
+    // quietly grows browser storage usage with no other warning.
+    const ARCHIVE_CAP_CONFIRM_THRESHOLD = 20;
+    let ui = { ...UI_DEFAULTS };
+    try {
+      const savedUi = JSON.parse(localStorage.getItem(uiStorageKey()) ?? "null");
+      if (savedUi && typeof savedUi === "object") ui = { ...UI_DEFAULTS, ...savedUi };
+    } catch (e) {
+      console.warn("Combat Timer: could not load panel layout", e);
+    }
+    function persistUi() {
+      try {
+        localStorage.setItem(uiStorageKey(), JSON.stringify(ui));
+      } catch (e) {
+        console.warn("Combat Timer: could not save panel layout", e);
+      }
+    }
+
     // ---- Persistence ----
     function storageKey() {
       return `ctp-state-${game.world?.id ?? "default"}-${game.user?.id ?? "default"}`;
@@ -1171,7 +1232,7 @@
       liveDirty = true;
       currentSegment.end = currentSegment.end ?? Date.now();
       const prev = segments[segments.length - 1] ?? null;
-      if (currentSegment.trigger === "pause" && prev && segMs(currentSegment) < ui.shortPauseMergeThresholdMs) {
+      if (currentSegment.trigger === "pause" && prev && segMs(currentSegment) < ui.shortMergeThresholdMs) {
         // Too short to be a meaningful pause - absorb it into whatever was
         // running right before instead of leaving a tiny segment behind.
         prev.end = currentSegment.end;
@@ -1270,14 +1331,23 @@
     // ownerId, then gets manually recategorized/reassigned same as always.
     // Works on the CURRENTLY SELECTED session, live or archived alike (see
     // getSelectedSessionData()), same as a category reassignment does.
+    // Returns the id of whichever piece ends up as this turn's structural
+    // opener (see the fromEnd:false branch below) - i.e. buildDisplayGroups()'s
+    // resulting group key - so the caller can force that group open. A
+    // group that was a single segment before this call renders collapsed by
+    // default the instant it becomes two (groupHTML()'s multi-segment
+    // branch starts closed, with no category chip on the collapsed header
+    // at all) - without re-expanding it, the segment you just split lands
+    // behind a header with no visible way to categorize or reassign either
+    // half. Returns null on failure (not enough room, or seg not found).
     function insertRetroactiveSplit(seg, durationMs, fromEnd) {
-      if (!seg || seg.end == null) return false;
+      if (!seg || seg.end == null) return null;
       const totalDur = seg.end - seg.start;
       const clamped = Math.min(durationMs, totalDur - MIN_SEGMENT_MS);
-      if (clamped < MIN_SEGMENT_MS) return false; // not enough room to carve anything out
+      if (clamped < MIN_SEGMENT_MS) return null; // not enough room to carve anything out
       const { segs } = getSelectedSessionData();
       const idx = segs.indexOf(seg);
-      if (idx === -1) return false;
+      if (idx === -1) return null;
       const boundary = fromEnd ? seg.end - clamped : seg.start + clamped;
       // Spread seg itself (like splitCurrentSegment()'s carryOver) rather
       // than hand-listing its fields - makeSegment()'s whole point is that
@@ -1315,8 +1385,91 @@
         segs.splice(idx, 0, newSeg);
       }
       markSelectedSessionDirty();
-      return true;
+      // fromEnd: seg keeps its original (possibly opening) trigger and stays
+      // first - it's still the opener. fromEnd:false: newSeg just took over
+      // that role (see the trigger swap above) - it's the opener now.
+      return fromEnd ? seg.id : newSeg.id;
     }
+
+    // Recombines two adjacent, closed segments into one - the inverse of a
+    // split, and a genuinely new capability (there was previously no way to
+    // undo an over-eager cut short of re-trading the whole boundary back via
+    // adjustSegmentBoundary(), which can only ever shrink one side toward
+    // zero, never actually eliminate it). Only offered between segments that
+    // are genuinely contiguous (prevSeg.end === nextSeg.start) AND in the
+    // same round (crossing a round boundary would corrupt buildTurnSlots()'s
+    // round accounting the same way a stray reorder would) AND both already
+    // closed - the live segment already has its own Split button and isn't a
+    // merge partner here, same "CLOSED segments only" scoping
+    // insertRetroactiveSplit()/adjustSegmentBoundary() already use.
+    // `ownerSeg` (prevSeg or nextSeg) is whichever side's identity survives -
+    // category, overrideOwnerId, combatantId/Name, ownerId, actorType/Id,
+    // defeated, turnIndex all come from it via the makeSegment() spread. The
+    // merged segment always inherits prevSeg's own start time AND prevSeg's
+    // own trigger, regardless of which side's identity won - it occupies the
+    // earlier, structurally-opening position, the same principle
+    // insertRetroactiveSplit()'s fromEnd:false branch already uses for a
+    // newly-first piece. Returns the merged segment's id, or null if the
+    // pair isn't a valid merge target.
+    function mergeSegments(prevSeg, nextSeg, ownerSeg) {
+      if (!prevSeg || !nextSeg || prevSeg.end == null || nextSeg.end == null) return null;
+      if (prevSeg.end !== nextSeg.start) return null;
+      if (prevSeg.round !== nextSeg.round) return null;
+      const { segs } = getSelectedSessionData();
+      const idx = segs.indexOf(prevSeg);
+      if (idx === -1 || segs.indexOf(nextSeg) !== idx + 1) return null;
+      const merged = makeSegment({ ...ownerSeg, id: uid(), start: prevSeg.start, end: nextSeg.end, trigger: prevSeg.trigger });
+      segs.splice(idx, 2, merged);
+      markSelectedSessionDirty();
+      return merged.id;
+    }
+    // Two segments merge "for free" (no picker) exactly when they'd already
+    // display identically - same category, same effective owner, same
+    // technical combatant. Anything else needs an explicit choice of which
+    // identity survives (renderSegments()'s merge-confirm bar branches on
+    // this) - merging silently would either drop a manual reassignment or a
+    // category flag without anyone choosing that.
+    function segmentsHaveSameIdentity(a, b) {
+      return a.category === b.category && a.overrideOwnerId === b.overrideOwnerId && a.combatantId === b.combatantId;
+    }
+
+    // Carves a brand-new segment out of an arbitrary [startMs, startMs+durMs)
+    // span inside an already-closed segment, then immediately applies
+    // category/overrideOwnerId to it - the segment-list timeline's
+    // click-and-drag-to-select gesture (see renderSegments()), for e.g. an
+    // Attack of Opportunity buried in the middle of someone else's turn.
+    // Built entirely out of up to two calls to insertRetroactiveSplit()
+    // rather than a new three-way split primitive, so the exact same vetted
+    // trigger-inheritance/category-recompute logic governs both new
+    // boundaries. Both calls mutate `seg` itself IN PLACE (per
+    // insertRetroactiveSplit()'s own contract: the ORIGINAL object is always
+    // the piece that shrinks, in both its fromEnd branches) rather than ever
+    // returning a *different* object to track - so `seg` is still the right
+    // reference to reassign at the end regardless of which branches ran.
+    // First call (if the span doesn't already reach the segment's own end)
+    // carves the trailing remainder off, shrinking `seg` down to
+    // [0, startMs+durMs). Second call (if the span doesn't already start at
+    // 0) carves the leading remainder off THAT, shrinking `seg` down to
+    // exactly the requested span. Either step is skipped when the span
+    // already touches that edge, so a span touching one edge costs only one
+    // real cut, not two, and a span that's already the segment's ENTIRE
+    // extent costs zero - just a plain reassignment. Returns `seg.id` (only
+    // its category/overrideOwnerId ever change - its own id never does), or
+    // null on failure (not enough room on either side - the same
+    // MIN_SEGMENT_MS floor insertRetroactiveSplit() already enforces applies
+    // to each cut individually, reused here for free).
+    function carveSpan(seg, startMs, durMs, category, overrideOwnerId) {
+      if (!seg || seg.end == null) return null;
+      const totalDur = seg.end - seg.start;
+      const tailRemainder = totalDur - startMs - durMs;
+      if (tailRemainder > 0 && !insertRetroactiveSplit(seg, tailRemainder, true)) return null;
+      if (startMs > 0 && !insertRetroactiveSplit(seg, startMs, false)) return null;
+      seg.category = category;
+      seg.overrideOwnerId = overrideOwnerId ?? null;
+      markSelectedSessionDirty();
+      return seg.id;
+    }
+
 
     function reconcileWithLiveState() {
       const liveCombat = game.combat ?? null;
@@ -1453,10 +1606,15 @@
       }
       // Foundry's turn tracker can visit the same round-position twice for
       // reasons that mean very different things:
-      // - A GM navigating backward to fix a mistake (revisiting a
-      //   combatant who already had a real turn this round, nothing about
-      //   their own position actually changed) - not a genuinely new turn,
-      //   see "backtrack" in isTurnStart()/buildDisplayGroups().
+      // - Both the GM and a player clicking "next turn" within a moment of
+      //   each other skips a combatant entirely, caught and reverted within
+      //   a few seconds - see isQuickTurnCorrection() below. Not worth
+      //   "backtrack"'s own bookkeeping at all.
+      // - A GM navigating backward to fix a mistake further out than that
+      //   quick window (revisiting a combatant who already had a real turn
+      //   this round, nothing about their own position actually changed) -
+      //   not a genuinely new turn, see "backtrack" in
+      //   isTurnStart()/buildDisplayGroups().
       // - A genuine mid-round reorder - PF2e's rule that a defeated PC's
       //   remaining turn relocates to right after whoever downed them, or a
       //   delayed combatant re-inserting themselves wherever they choose to
@@ -1476,6 +1634,24 @@
       const newRound = combat?.round ?? null;
       const newInitiative = combat?.combatant?.initiative ?? null;
       const priorThisRound = lastSegmentForCombatantInRound(newCombatantId, newRound);
+
+      if (isQuickTurnCorrection(priorThisRound, newInitiative, Date.now(), ui.shortMergeThresholdMs)) {
+        // Discard the whole confused episode - priorThisRound and every
+        // segment recorded after it (an innocent bystander combatant this
+        // skipped past entirely, say), plus whatever's currently running -
+        // and reopen this combatant's turn from scratch, back-dated to when
+        // the episode actually began, as a perfectly ordinary turn. It was
+        // never really anyone else's turn or a second turn for this
+        // combatant; it was one turn that started a little chaotically.
+        const idx = segments.indexOf(priorThisRound);
+        if (idx !== -1) segments.splice(idx);
+        liveDirty = true;
+        currentSegment = null;
+        openSegment("turn", combat?.combatant ?? null, combat);
+        currentSegment.start = priorThisRound.start;
+        return;
+      }
+
       const trigger = !priorThisRound ? "turn"
         : priorThisRound.initiative !== newInitiative ? "delay-resume"
         : "backtrack";
@@ -2578,38 +2754,6 @@
       });
     }
 
-    // ---- Panel UI state ----------------------------------------------------
-    // Everything below is pure presentation state. None of it is part of the
-    // tracked data, and none of it is stored in the tracking blob - it lives
-    // under its own localStorage key so a corrupt/absent UI state can never
-    // take session data down with it.
-    function uiStorageKey() {
-      return `ctp-ui-${game.world?.id ?? "default"}-${game.user?.id ?? "default"}`;
-    }
-    const UI_DEFAULTS = {
-      left: null, top: 60, panelWidth: 300, segHeight: 240, summaryOpen: false, maxArchivedSessions: 10,
-      shortPauseMergeThresholdMs: 3000, // a pause shorter than this is noise (toggle lag, a misclick) - folded into whatever ran right before instead of shown as its own segment
-      setupPauseThresholdMs: SETUP_PAUSE_THRESHOLD_MS,
-    };
-    // Past this, each further +5 step needs an explicit confirm - each
-    // archived session is its own localStorage key, so a very high cap
-    // quietly grows browser storage usage with no other warning.
-    const ARCHIVE_CAP_CONFIRM_THRESHOLD = 20;
-    let ui = { ...UI_DEFAULTS };
-    try {
-      const savedUi = JSON.parse(localStorage.getItem(uiStorageKey()) ?? "null");
-      if (savedUi && typeof savedUi === "object") ui = { ...UI_DEFAULTS, ...savedUi };
-    } catch (e) {
-      console.warn("Combat Timer: could not load panel layout", e);
-    }
-    function persistUi() {
-      try {
-        localStorage.setItem(uiStorageKey(), JSON.stringify(ui));
-      } catch (e) {
-        console.warn("Combat Timer: could not save panel layout", e);
-      }
-    }
-
     const PANEL_WIDTH_DEFAULT = 300;
     const PANEL_WIDTH_MIN = 220;
     const PANEL_WIDTH_MAX = 560;
@@ -2619,23 +2763,29 @@
     let segFilter = "all";              // "all" | "setup" | "reassigned" | "long"
     let expandedGroups = new Set();     // turn-slot keys (opening segment id) currently expanded
     let liveGroupsSeeded = new Set();   // live-group keys already given their one-time default-expanded seed
+    let collapsedRounds = new Set();    // round numbers explicitly collapsed by the user - default is expanded
     let openCatSegId = null;            // which segment has its category picker open
     let boundaryOpenId = null;          // the older (prev) segment's id whose boundary-trade stepper is open, if any
-    let retroSplitSegId = null;         // which segment has its retroactive-split stepper open
-    let retroSplitDurationS = 15;       // current stepper value (seconds) for whichever retro-split is open
-    let retroSplitFromEnd = true;       // true = carve the new segment off the end (default), false = off the start
-    // The four segment-row pickers (category, player-reassignment, boundary
-    // trade, retroactive split) are mutually exclusive - opening one should
-    // always close the others. Centralized here rather than duplicating the
-    // same 4-line reset at every open-handler: a handler that forgot to
-    // reset one of these let two pickers render open at once (harmless
-    // today only because every open-handler happened to reset all of them
-    // by hand - a fragile invariant to rely on as more pickers get added).
+    let selectedSegId = null;           // which CLOSED segment is selected on its group's cut/merge timeline, if any
+    let pendingCarve = null;            // { segId, startMs, durMs } - a dragged-out span awaiting an assignment pick
+    let mergePair = null;               // { prevId, nextId } - two adjacent segments awaiting a merge confirmation
+    let trackDrag = null;               // in-progress pointer drag on a timeline block, see renderSegments()
+    let mergeDragActive = false;        // in-progress drag-to-merge from a timeline's ⠿ handle, see renderSegments()
+    // The pickers below (category, player-reassignment, boundary trade, and
+    // the cut/merge timeline's own selection/carve/merge state) are mutually
+    // exclusive - opening one should always close the others. Centralized
+    // here rather than duplicating the same reset at every open-handler: a
+    // handler that forgot to reset one of these let two pickers render open
+    // at once (harmless today only because every open-handler happened to
+    // reset all of them by hand - a fragile invariant to rely on as more
+    // pickers get added).
     function closeAllPickers() {
       openCatSegId = null;
       playerPickerSegId = null;
       boundaryOpenId = null;
-      retroSplitSegId = null;
+      selectedSegId = null;
+      pendingCarve = null;
+      mergePair = null;
     }
     let menuOpen = false;               // the ⋯ overflow menu
     let postMenuOpen = false;           // the "Post report" dropdown
@@ -3014,6 +3164,92 @@
           cursor: pointer; padding: 2px 7px; border-radius: 5px;
           font-size: 10px; white-space: nowrap;
         }
+
+        /* ---- Cut/merge timeline (groupHTML() / timelineHTML()) --------- */
+        /* .ctp-blk gets its color from --c rather than a separate inline
+           background: a competing inline background would always beat any
+           class rule regardless of specificity, silently preventing
+           .ctp-blk-paused's own background (below) from ever applying. */
+        #combat-timer-panel .ctp-track { position: relative; --ctp-track-h: 18px; height: var(--ctp-track-h); }
+        /* The fill is its OWN clipping layer, separate from .ctp-track -
+           only it gets overflow:hidden. .ctp-track itself stays
+           overflow:visible so the cut tooltip/band (appended as its direct
+           children, see renderSegments()) can float above the bar without
+           being clipped by the very box they're describing. */
+        #combat-timer-panel .ctp-trackfill {
+          height: 100%; border-radius: 3px; display: flex; overflow: hidden;
+          background: rgba(255,255,255,0.05);
+        }
+        #combat-timer-panel .ctp-blk {
+          height: var(--ctp-track-h); position: relative; cursor: pointer; background: var(--c);
+        }
+        #combat-timer-panel .ctp-blk:first-child { border-radius: 3px 0 0 3px; }
+        #combat-timer-panel .ctp-blk:last-child { border-radius: 0 3px 3px 0; }
+        #combat-timer-panel .ctp-blk-selected { outline: 2px solid #e8e8f0; z-index: 3; border-radius: 3px; }
+        #combat-timer-panel .ctp-blk-selected.ctp-blk-armed {
+          cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='22' height='22' viewBox='0 0 22 22'><g fill='none' stroke='white' stroke-width='1.6'><circle cx='5' cy='16' r='2.6'/><circle cx='13' cy='16' r='2.6'/><path d='M6.8 14.2 L16 4 M11.2 14.2 L2 4'/></g></svg>") 11 11, crosshair;
+        }
+        #combat-timer-panel .ctp-blk-mtarget { outline: 2px dashed #7fb98a; z-index: 4; border-radius: 3px; }
+        /* Paused segments get a fine diagonal hatch in their own color
+           rather than a flat fill - a texture variant for "same person, but
+           the clock wasn't really running", distinct from a plain block.
+           Lives on ::after (position:absolute, inset:0) rather than on
+           .ctp-blk's own background: an absolutely-positioned child is, by
+           the CSS spec itself, removed from layout and cannot influence its
+           parent's own size - this is what actually fixed a real bug where
+           the gradient background (tried directly on .ctp-blk) rendered up
+           to ~15px taller than the block's own 18px box in at least one
+           real engine, for reasons that traced to the gradient itself
+           rather than anything layout-related. Explicit per-stop positions
+           (not the newer compact "color start end" shorthand) for the same
+           reason - the shorthand rendered as a soft blend instead of hard
+           stripes in an older WebKit build tested during that
+           investigation, so the more universally-supported syntax is used
+           on principle even though it's more verbose.
+        */
+        #combat-timer-panel .ctp-blk-paused::after {
+          content: ""; position: absolute; inset: 0; pointer-events: none;
+          background: repeating-linear-gradient(45deg,
+            var(--c) 0px, var(--c) 3px,
+            rgba(0,0,0,0.32) 3px, rgba(0,0,0,0.32) 5px);
+        }
+        #combat-timer-panel .ctp-blk:first-child::after { border-radius: 3px 0 0 3px; }
+        #combat-timer-panel .ctp-blk:last-child::after { border-radius: 0 3px 3px 0; }
+        #combat-timer-panel .ctp-toolsrow { display: flex; justify-content: center; margin-bottom: 4px; }
+        #combat-timer-panel .ctp-tools { display: inline-flex; gap: 2px; }
+        #combat-timer-panel .ctp-tools > span {
+          background: ${THEME.sectionBg}; border: 1px solid ${THEME.controlBorder}; border-radius: 3px;
+          font-size: 9px; line-height: 13px; text-align: center; color: ${THEME.panelText}; padding: 0 5px;
+        }
+        #combat-timer-panel .ctp-tool-arrow { cursor: pointer; }
+        #combat-timer-panel .ctp-tool-arrow.off { opacity: 0.25; cursor: default; }
+        #combat-timer-panel .ctp-tool-hold { cursor: grab; letter-spacing: 1px; }
+        #combat-timer-panel .ctp-band {
+          position: absolute; top: 0; bottom: 0; background: rgba(255,255,255,0.22);
+          border-left: 2px solid #fff; border-right: 2px solid #fff; box-sizing: border-box;
+          pointer-events: none; z-index: 5;
+        }
+        #combat-timer-panel .ctp-cutline {
+          position: absolute; top: -3px; bottom: -3px; width: 1px; background: #fff;
+          pointer-events: none; z-index: 5;
+        }
+        #combat-timer-panel .ctp-tip {
+          position: absolute; bottom: 22px; transform: translateX(-50%);
+          background: ${THEME.sectionBg}; border: 1px solid ${THEME.controlBorder}; border-radius: 4px;
+          padding: 1px 6px; font-size: 10px; font-variant-numeric: tabular-nums;
+          white-space: nowrap; pointer-events: none; z-index: 9;
+        }
+
+        /* ---- Round containers (roundContainerHTML()) -------------------- */
+        #combat-timer-panel .ctp-round-even { background: ${THEME.panelBg}; }
+        #combat-timer-panel .ctp-round-odd { background: #1a1a20; }
+        #combat-timer-panel .ctp-round-even .ctp-round-head { background: #1c1c24; }
+        #combat-timer-panel .ctp-round-odd .ctp-round-head { background: #20202a; }
+        #combat-timer-panel .ctp-round-head {
+          display: flex; align-items: center; gap: 6px; padding: 5px 10px; font-size: 10px;
+          letter-spacing: 0.5px; cursor: pointer;
+        }
+        #combat-timer-panel .ctp-round-head:hover { filter: brightness(1.12); }
       `;
       document.head.appendChild(style);
     }
@@ -3102,9 +3338,9 @@
     // control in renderArchiveList(), just with two rows instead of one.
     const SETTINGS_ROWS = [
       {
-        key: "shortPauseMergeThresholdMs",
-        label: "Merge pauses shorter than",
-        hint: "A pause this short is dropped - absorbed into whatever ran right before it instead of shown as its own segment.",
+        key: "shortMergeThresholdMs",
+        label: "Merge pauses & quick turn-order corrections shorter than",
+        hint: "A pause this short is dropped - absorbed into whatever ran right before it. A turn-order correction this quick (e.g. an accidental double-click skipping someone, caught right away) is dropped too - folded into the turn that follows instead of tracked as its own segment.",
         min: 0, max: 30000, step: 1000,
       },
       {
@@ -3455,7 +3691,10 @@
     function segmentSignature(groups) {
       const parts = [
         selectedSession, segFilter, openCatSegId ?? "", playerPickerSegId ?? "", [...expandedGroups].sort().join(","),
-        boundaryOpenId ?? "", retroSplitSegId ?? "", retroSplitSegId ? `${retroSplitDurationS}:${retroSplitFromEnd}` : "",
+        [...collapsedRounds].sort().join(","),
+        boundaryOpenId ?? "", selectedSegId ?? "",
+        pendingCarve ? `${pendingCarve.segId}:${pendingCarve.startMs}:${pendingCarve.durMs}` : "",
+        mergePair ? `${mergePair.prevId}:${mergePair.nextId}` : "",
       ];
       for (const g of groups) {
         parts.push(`G${g.key}:${g.segments.length}`);
@@ -3465,13 +3704,186 @@
           // hidden NPC name mid-combat, and without it in the signature the
           // list wouldn't reflect that until some other field changed too.
           // start included alongside end - a boundary trade (see
-          // adjustSegmentBoundary()) can shift a segment's start without
-          // its own end ever changing (it's the neighbor's end that moved).
+          // adjustSegmentBoundary()), a merge, or a carve can each shift or
+          // create a segment's start without its own end ever changing.
           parts.push(`${s.id}:${s.category}:${s.overrideOwnerId ?? ""}:${s.defeated ? 1 : 0}:${s.combatantName}:${s.start}:${s.end === null ? "live" : s.end}`);
         }
       }
       return parts.join("|");
     }
+
+    // What color a segment's own dot/chip would be - a "player" segment by
+    // its (possibly reassigned) owner's color, everything else by its
+    // category color. Shared by groupHTML()'s composition chip, the round
+    // container's own composition strip, and the cut/merge timeline's
+    // blocks, so all three agree on what color means what.
+    function chipColorFor(seg) {
+      return seg.category === "player"
+        ? getCombatantColor(resolvedOwner(seg))
+        : (CATEGORY_META[seg.category]?.bg ?? CATEGORY_META.player.bg);
+    }
+
+    // Finds whichever group a segment currently belongs to and re-expands
+    // it - shared by the carve/merge confirm handlers below. A group's key
+    // is its opener's id, which a merge or a carve can change (the opener
+    // itself getting merged away, or a new segment becoming the group's
+    // first segment) - re-deriving the group fresh and expanding whatever
+    // its CURRENT key actually is avoids the now-stale key silently leaving
+    // the group collapsed right after the edit that was just made to it
+    // (the same problem the old retroactive-split UI's own confirm handler
+    // already had to solve the same way, before the cut/merge timeline
+    // replaced it).
+    function reopenGroupContaining(segId) {
+      const g = buildDisplayGroups().find((gr) => gr.segments.some((s) => s.id === segId));
+      if (g) expandedGroups.add(g.key);
+    }
+
+    // The interactive cut/merge surface for a fully-CLOSED group (a group
+    // still containing the live segment keeps the plain per-row list only -
+    // see groupHTML() - since a running duration has nothing stable to
+    // click/drag on and already has its own ✂️ Split button on the live
+    // line). Each segment becomes a proportional block on a single bar;
+    // clicking a block selects it (turning the pointer into scissors while
+    // hovering it - see the [data-blk-seg] handlers in renderSegments()): a
+    // plain click cuts at that position, a drag selects a span and asks who
+    // it belongs to (carveSpan()). A small arrow/drag control appears above
+    // the selection to merge it into whichever neighbor is clicked or
+    // dragged onto (mergeSegments()). Blocks are colored via chipColorFor(),
+    // the same function the row list and its composition chip already use,
+    // so nothing the bar shows ever contradicts what expanding a segment's
+    // own row would reveal.
+    function timelineHTML(g) {
+      const segs = g.segments;
+      const span = segs.reduce((sum, s) => sum + segMs(s), 0) || 1;
+      const blocks = segs.map((s) => {
+        const w = (segMs(s) / span) * 100;
+        const cls = ["ctp-blk"];
+        if (s.id === selectedSegId) cls.push("ctp-blk-selected", "ctp-blk-armed");
+        if (s.trigger === "pause") cls.push("ctp-blk-paused");
+        return `<div class="${cls.join(" ")}" data-blk-seg="${s.id}" style="width:${w}%; --c:${chipColorFor(s)};"></div>`;
+      }).join("");
+
+      const selIdx = segs.findIndex((s) => s.id === selectedSegId);
+      let toolsRow = "";
+      if (selIdx >= 0 && !pendingCarve && !mergePair) {
+        const leftOk = selIdx > 0, rightOk = selIdx < segs.length - 1;
+        toolsRow = `<div class="ctp-toolsrow"><div class="ctp-tools">
+            <span class="ctp-tool-arrow${leftOk ? "" : " off"}" data-merge-dir="-1" title="Merge into the previous segment">◀</span>
+            <span class="ctp-tool-hold" data-merge-hold="1" title="Drag onto a neighbor to merge">⠿</span>
+            <span class="ctp-tool-arrow${rightOk ? "" : " off"}" data-merge-dir="1" title="Merge into the next segment">▶</span>
+          </div></div>`;
+      }
+
+      const hint = pendingCarve || mergePair ? ""
+        : selIdx >= 0 ? "Scissors: click to cut · drag to select a span"
+        : "Click a segment to select it.";
+
+      return `
+        <div class="ctp-trackwrap">
+          ${toolsRow}
+          <div class="ctp-track" data-track="${g.key}"><div class="ctp-trackfill">${blocks}</div></div>
+          ${hint ? `<div style="font-size:10px; opacity:0.5; margin-top:6px;">${hint}</div>` : ""}
+          ${carveOrMergeBarHTML(g)}
+        </div>`;
+    }
+
+    // The follow-up bar under a group's timeline once a span has been
+    // carved out (asking who it belongs to) or a merge has been proposed
+    // (asking, only when needed, whose identity survives). Kept as its own
+    // function rather than inlined into timelineHTML() so both branches can
+    // early-return "" without the caller needing to know which case applied.
+    function carveOrMergeBarHTML(g) {
+      if (pendingCarve && g.segments.some((s) => s.id === pendingCarve.segId)) {
+        const seg = findSegment(pendingCarve.segId);
+        const gmOwned = !seg || !resolvedOwner(seg);
+        const playerChips = getCombatPlayers().map((p) => `
+          <span class="ctp-chip" data-carve-owner="${p.ownerId}"
+            style="background:${p.color}; color:${labelColorOn(p.color)};">${escapeHtml(p.name)}</span>`).join("");
+        const otherCats = ["gm", "team", "setup", "ignore"]
+          .filter((key) => key !== "setup" || gmOwned)
+          .map((key) => `<span class="ctp-chip" data-carve-cat="${key}" data-hover
+            style="border:1px solid ${THEME.chipBorder};">${CATEGORY_META[key].label}</span>`).join("");
+        return `
+          <div style="margin-top:7px; font-size:10px;">
+            <div style="opacity:0.6; margin-bottom:4px;">This ${formatDuration(Math.round(pendingCarve.durMs / 1000))} belongs to</div>
+            <div style="display:flex; flex-wrap:wrap; gap:4px;">
+              ${playerChips}${otherCats}
+              <span class="ctp-chip" data-carve-cancel="1" data-hover style="border:1px solid ${THEME.chipBorder};">Cancel</span>
+            </div>
+          </div>`;
+      }
+      if (mergePair && g.segments.some((s) => s.id === mergePair.prevId)) {
+        const prevSeg = findSegment(mergePair.prevId), nextSeg = findSegment(mergePair.nextId);
+        if (!prevSeg || !nextSeg) return "";
+        if (segmentsHaveSameIdentity(prevSeg, nextSeg)) {
+          return `
+            <div style="margin-top:7px; font-size:10px; display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+              <span style="opacity:0.6;">Merge these into one segment?</span>
+              <span class="ctp-chip" data-merge-confirm="prev" style="background:${THEME.accent}; color:#fff;">⌫ Merge</span>
+              <span class="ctp-chip" data-merge-cancel="1" data-hover style="border:1px solid ${THEME.chipBorder};">Cancel</span>
+            </div>`;
+        }
+        const option = (label, which, seg) => {
+          const c = chipColorFor(seg);
+          return `<span class="ctp-chip" data-merge-confirm="${which}" style="background:${c}; color:${labelColorOn(c)};">${label}</span>`;
+        };
+        return `
+          <div style="margin-top:7px; font-size:10px;">
+            <div style="opacity:0.6; margin-bottom:4px;">Different categories - merge as</div>
+            <div style="display:flex; flex-wrap:wrap; gap:4px;">
+              ${option("Earlier", "prev", prevSeg)}
+              ${option("Later", "next", nextSeg)}
+              <span class="ctp-chip" data-merge-cancel="1" data-hover style="border:1px solid ${THEME.chipBorder};">Cancel</span>
+            </div>
+          </div>`;
+      }
+      return "";
+    }
+
+    // Applies a completed carve - shared by the category chips and the
+    // player chips in carveOrMergeBarHTML(), so both paths end the gesture
+    // identically (clear pendingCarve, reopen the (possibly new) group,
+    // drop the selection, persist, toast).
+    function finishCarve(category, overrideOwnerId) {
+      if (!pendingCarve) return;
+      const seg = findSegment(pendingCarve.segId);
+      const { segId, startMs, durMs } = pendingCarve;
+      pendingCarve = null;
+      if (!seg) { renderPanel(); return; }
+      const carvedId = carveSpan(seg, startMs, durMs, category, overrideOwnerId);
+      if (!carvedId) {
+        toast("Couldn't carve that span - not enough room.");
+        renderPanel();
+        return;
+      }
+      reopenGroupContaining(carvedId);
+      selectedSegId = null;
+      persist();
+      toast(`Assigned ${formatDuration(Math.round(durMs / 1000))} to ${category === "player" ? ownerName(overrideOwnerId) : CATEGORY_META[category].label}.`);
+      renderPanel();
+    }
+
+    // Applies a completed merge - shared by the "⌫ Merge" (same-identity)
+    // and "Earlier"/"Later" (different-identity) confirm chips.
+    function finishMerge(which) {
+      if (!mergePair) return;
+      const prevSeg = findSegment(mergePair.prevId), nextSeg = findSegment(mergePair.nextId);
+      mergePair = null;
+      if (!prevSeg || !nextSeg) { renderPanel(); return; }
+      const ownerSeg = which === "next" ? nextSeg : prevSeg;
+      const mergedId = mergeSegments(prevSeg, nextSeg, ownerSeg);
+      if (!mergedId) {
+        toast("Couldn't merge those segments.");
+        renderPanel();
+        return;
+      }
+      reopenGroupContaining(mergedId);
+      selectedSegId = null;
+      persist();
+      toast("Merged.");
+      renderPanel();
+    }
+
 
     function categoryChipHTML(seg) {
       const meta = CATEGORY_META[seg.category] ?? CATEGORY_META.player;
@@ -3562,30 +3974,6 @@
         ${stepper}`;
     }
 
-    // Inline control on a CLOSED segment's row for carving a brand-new
-    // segment out of one end of it (see insertRetroactiveSplit()) - the
-    // retroactive equivalent of the live ✂️ Split button, for a reaction (or
-    // similar) noticed only after the tracker already moved on.
-    function retroSplitPickerHTML(seg) {
-      const maxS = retroSplitMaxS(seg);
-      const durationS = Math.min(retroSplitDurationS, maxS);
-      const dirChip = (label, isEnd) => {
-        const active = retroSplitFromEnd === isEnd;
-        return `<span class="ctp-chip" data-retro-dir="${seg.id}:${isEnd}" ${active ? "" : "data-hover"}
-          style="${active ? `background:${THEME.accent}; color:#fff;` : `border:1px solid ${THEME.chipBorder};`}">${label}</span>`;
-      };
-      return `
-        <div style="display:flex; align-items:center; gap:5px; margin-top:5px; font-size:11px; flex-wrap:wrap;">
-          <span style="opacity:0.6;">Split off</span>
-          <span data-retro-delta="${seg.id}:-5" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">−</span>
-          <span style="font-variant-numeric:tabular-nums; min-width:2.5em; text-align:center;">${durationS}s</span>
-          <span data-retro-delta="${seg.id}:5" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">+</span>
-          ${dirChip("from end", true)}
-          ${dirChip("from start", false)}
-          <span data-retro-confirm="${seg.id}" data-hover style="cursor:pointer; padding:0 8px; border-radius:4px; background:${THEME.accent};">✂️ Confirm</span>
-        </div>`;
-    }
-
     function segRowHTML(seg) {
       const live = seg.end === null;
       const triggerIcon = seg.trigger === "pause" ? "⏸ "
@@ -3601,13 +3989,10 @@
       const defeated = seg.defeated ? " 💀" : "";
       const dur = formatDuration(Math.round(segMs(seg) / 1000));
       const fullText = secondary ? `${primary} ${isNote ? `(from ${secondary})` : secondary}` : primary;
-      // Only a CLOSED segment long enough for both resulting pieces to meet
-      // MIN_SEGMENT_MS can be retroactively split - the live one already
-      // has its own ✂️ Split button on the live line.
-      const retroChip = canRetroSplit(seg)
-        ? `<span class="ctp-chip" data-retro-open="${seg.id}" title="Insert a retroactive split"
-             style="border:1px solid ${THEME.chipBorder}; cursor:pointer;">✂️</span>`
-        : "";
+      // No more ✂️ retro-split chip here - the group's own cut/merge
+      // timeline (see timelineHTML(), rendered once above this whole list)
+      // is now the entry point for carving a new segment out of any one of
+      // these rows, live or closed alike.
       return `
         <div data-anchor-seg="${seg.id}" style="padding:4px 0;">
           <div style="display:flex; align-items:center; gap:6px; font-size:11px;">
@@ -3617,10 +4002,8 @@
             </span>
             <span ${live ? `data-live-dur="${seg.id}"` : ""} style="opacity:0.85; font-variant-numeric:tabular-nums; flex-shrink:0;">${dur}</span>
             ${categoryChipHTML(seg)}
-            ${retroChip}
           </div>
           ${openCatSegId === seg.id ? categoryPickerHTML(seg) : ""}
-          ${retroSplitSegId === seg.id ? retroSplitPickerHTML(seg) : ""}
         </div>`;
     }
 
@@ -3634,12 +4017,14 @@
         : `<span style="flex-shrink:0;">👹</span>`;
       const live = groupIsLive(g);
 
-      // A slot that never got split is one segment, so a header plus a single
-      // child would print the same name and duration twice. Render it as one
-      // row that carries the category chip directly - no expanding needed to
-      // reach the only thing there is to edit. Its own duration is shown as-is
-      // regardless of category - there's no "other" time in this row to
-      // conflate it with, unlike a multi-segment group's header total below.
+      // A slot that never got split is one segment - by far the most common
+      // shape in the list. While it contains the live segment, this stays a
+      // single non-expandable row exactly as before (nothing stable to
+      // cut/merge on a still-running duration, and the live line already has
+      // its own ✂️ Split button). Once closed, it becomes expandable like any
+      // other group - expanding reveals its own one-block cut/merge timeline
+      // (timelineHTML() below), which is now the entry point for carving a
+      // reaction out of it, superseding the old always-visible ✂️ chip.
       if (g.segments.length === 1) {
         const seg = g.segments[0];
         const total = formatDuration(Math.round(segMs(seg) / 1000));
@@ -3648,29 +4033,39 @@
           ? ` <span style="opacity:0.45;">${isNote ? `(from ${escapeHtml(secondaryName)})` : escapeHtml(secondaryName)}</span>`
           : "";
         const fullText = secondaryName ? `${primaryName} ${isNote ? `(from ${secondaryName})` : secondaryName}` : primaryName;
-        // Same retroactive-split entry point segRowHTML() offers a
-        // multi-segment group's own children - a turn that never got split
-        // is still by far the most common shape in the list, so it needs
-        // this control too, not just turns that already have parts.
-        const retroChip = canRetroSplit(seg)
-          ? `<span class="ctp-chip" data-retro-open="${seg.id}" title="Insert a retroactive split"
-               style="border:1px solid ${THEME.chipBorder}; cursor:pointer;">✂️</span>`
-          : "";
+        if (live) {
+          return `
+            <div data-anchor-group="${g.key}" style="border-bottom:1px solid rgba(255,255,255,0.05); padding:6px 10px;">
+              <div style="display:flex; align-items:center; gap:6px; font-size:11px;">
+                <span style="opacity:0.45; font-size:10px; font-variant-numeric:tabular-nums; flex-shrink:0;">${formatClock(seg.start)}</span>
+                ${dot}
+                <span title="${escapeHtml(fullText)}" style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+                  ${escapeHtml(primaryName)}${secondary}
+                  ${seg.defeated ? " 💀" : ""} ●
+                </span>
+                <span data-live-dur="${seg.id}" style="font-variant-numeric:tabular-nums; flex-shrink:0; opacity:0.85;">${total}</span>
+                ${categoryChipHTML(seg)}
+              </div>
+              ${openCatSegId === seg.id ? categoryPickerHTML(seg) : ""}
+            </div>`;
+        }
+        const header = `
+          <div data-group-row data-group="${g.key}" data-anchor-group="${g.key}" style="display:flex; align-items:center; gap:6px;
+               padding:6px 10px; font-size:11px; cursor:pointer;">
+            <span style="opacity:0.5; width:9px; flex-shrink:0;">${expanded ? "▾" : "▸"}</span>
+            ${dot}
+            <span title="${escapeHtml(fullText)}" style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+              ${escapeHtml(primaryName)}${secondary}${seg.defeated ? " 💀" : ""}
+            </span>
+            <span style="font-variant-numeric:tabular-nums; flex-shrink:0; opacity:0.85;">${total}</span>
+            ${categoryChipHTML(seg)}
+          </div>`;
+        const catPicker = openCatSegId === seg.id ? `<div style="padding:0 10px 6px 10px;">${categoryPickerHTML(seg)}</div>` : "";
+        if (!expanded) return `<div style="border-bottom:1px solid rgba(255,255,255,0.05);">${header}${catPicker}</div>`;
         return `
-          <div data-anchor-group="${g.key}" style="border-bottom:1px solid rgba(255,255,255,0.05); padding:6px 10px;">
-            <div style="display:flex; align-items:center; gap:6px; font-size:11px;">
-              <span style="opacity:0.45; font-size:10px; font-variant-numeric:tabular-nums; flex-shrink:0;">${formatClock(seg.start)}</span>
-              ${dot}
-              <span title="${escapeHtml(fullText)}" style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
-                ${escapeHtml(primaryName)}${secondary}
-                ${seg.defeated ? " 💀" : ""}${live ? " ●" : ""}
-              </span>
-              <span ${live ? `data-live-dur="${seg.id}"` : ""} style="font-variant-numeric:tabular-nums; flex-shrink:0; opacity:0.85;">${total}</span>
-              ${categoryChipHTML(seg)}
-              ${retroChip}
-            </div>
-            ${openCatSegId === seg.id ? categoryPickerHTML(seg) : ""}
-            ${retroSplitSegId === seg.id ? retroSplitPickerHTML(seg) : ""}
+          <div style="border-bottom:1px solid rgba(255,255,255,0.05); background:#1b1b23;">
+            ${header}${catPicker}
+            <div style="margin:0 10px 6px 22px;">${timelineHTML(g)}</div>
           </div>`;
       }
 
@@ -3694,19 +4089,15 @@
       // elsewhere - the children show the truth when expanded, but a small
       // composition chip (reusing proportionalSegmentsHtml(), same as
       // the chat report bars) signals the split at a glance instead. Colored
-      // the same way a segment's own dot/chip would be: a "player" segment
-      // by its (possibly reassigned) owner's color, everything else by its
-      // category color - so the chip lines up with what expanding reveals.
+      // via chipColorFor() - the same function the timeline's own blocks use
+      // below - so the chip lines up with what expanding reveals.
       // "ignore" segments are left out, matching groupTotalMs()'s exclusion.
-      const chipColor = (seg) => seg.category === "player"
-        ? getCombatantColor(resolvedOwner(seg))
-        : (CATEGORY_META[seg.category]?.bg ?? CATEGORY_META.player.bg);
       const countable = g.segments.filter((s) => s.category !== "ignore");
-      const mixed = new Set(countable.map(chipColor)).size > 1;
+      const mixed = new Set(countable.map(chipColorFor)).size > 1;
       const compositionChip = mixed
         ? `<span title="Mixes more than one category/owner - expand to see the split"
                  style="flex-shrink:0; width:30px; height:7px; border-radius:3px; overflow:hidden; display:flex;">
-             ${proportionalSegmentsHtml(countable.map((s) => ({ ms: segMs(s), color: chipColor(s) })), Infinity)}
+             ${proportionalSegmentsHtml(countable.map((s) => ({ ms: segMs(s), color: chipColorFor(s) })), Infinity)}
            </span>`
         : "";
       // Same primary/secondary swap as the single-segment row above, driven
@@ -3750,13 +4141,51 @@
 
       // visible is chronological (oldest first) within a group, so
       // visible[i-1] is always the older/prev side of the boundary between
-      // it and visible[i].
+      // it and visible[i]. The cut/merge timeline itself always reflects the
+      // group's FULL, unfiltered segments (see timelineHTML()) - cutting or
+      // merging needs the whole picture regardless of what the active filter
+      // is currently hiding from the row list below it - and is only shown
+      // once the group is fully closed; a still-live group keeps exactly the
+      // plain row list it always had, nothing new here.
+      const timeline = live ? "" : timelineHTML(g);
       const children = visible.map((s, i) => (i > 0 ? boundaryDividerHTML(visible[i - 1], s) : "") + segRowHTML(s)).join("");
       return `
         <div style="border-bottom:1px solid rgba(255,255,255,0.05); background:#1b1b23;">
           ${header}
-          <div style="margin:0 10px 6px 22px; border-left:2px solid #33333f; padding-left:8px;">${children}</div>
+          <div style="margin:0 10px 6px 22px;">
+            ${timeline}
+            <div style="border-left:2px solid #33333f; padding-left:8px; ${timeline ? "margin-top:6px;" : ""}">${children}</div>
+          </div>
         </div>`;
+    }
+
+    // Wraps a run of consecutive same-round groups (see renderSegments())
+    // into one collapsible container with its own composition strip and
+    // total, replacing the old flat "🔄 ROUND N" text marker. Shading
+    // alternates by the round NUMBER itself (round % 2), not by position in
+    // whatever's currently visible - so a specific round keeps the same
+    // shade regardless of filtering/scrolling, rather than flickering
+    // depending on what else happens to be shown. A round stays forced open
+    // (ignoring collapsedRounds) while it contains the live group, or while
+    // any filter is active - same "can't hide what you're filtering for"
+    // reasoning renderSegments() already applies at the group level.
+    function roundContainerHTML(round, roundGroups, filtering) {
+      const roundLive = roundGroups.some(groupIsLive);
+      const collapsed = !filtering && !roundLive && collapsedRounds.has(round);
+      const total = roundGroups.reduce((sum, g) => sum + groupTotalMs(g), 0);
+      const shadeClass = round % 2 === 0 ? "ctp-round-even" : "ctp-round-odd";
+      const strip = proportionalSegmentsHtml(
+        roundGroups.map((g) => ({ ms: Math.max(1, groupTotalMs(g)), color: chipColorFor(g.opener) })), Infinity);
+      const turnWord = roundGroups.length === 1 ? "turn" : "turns";
+      const head = `
+        <div class="ctp-round-head" data-round-toggle="${round}">
+          <span style="opacity:0.5;">${collapsed ? "▸" : "▾"}</span>
+          <span style="flex:1;">🔄 ROUND ${round} <span style="opacity:0.45; letter-spacing:0;">· ${roundGroups.length} ${turnWord}</span></span>
+          <span style="width:34px; height:5px; border-radius:3px; overflow:hidden; display:flex; flex-shrink:0;">${strip}</span>
+          <span style="font-variant-numeric:tabular-nums; opacity:0.7;">${formatDuration(Math.round(total / 1000))}</span>
+        </div>`;
+      const body = collapsed ? "" : roundGroups.map((g) => groupHTML(g, filtering || expandedGroups.has(g.key))).join("");
+      return `<div class="${shadeClass}">${head}${body}</div>`;
     }
 
     function renderSegments() {
@@ -3804,23 +4233,27 @@
         return;
       }
 
-      // Newest first, chronological inside a group. Round markers are emitted
-      // as the (reversed) walk crosses a round boundary.
+      // Newest first, chronological inside a group. Consecutive groups
+      // sharing a round get wrapped into one collapsible container
+      // (roundContainerHTML()) instead of a flat "🔄 ROUND N" text marker -
+      // a group with round == null (no round to attribute it to) is left
+      // exactly as before, unwrapped.
       const ordered = [...groups].reverse();
       let html = "";
-      ordered.forEach((g, i) => {
-        const nextRound = ordered[i + 1]?.round ?? null;
-        // A filtered group can be auto-expanded: hiding a match behind a
-        // collapsed header would defeat the point of filtering for it.
-        const expanded = filtering || expandedGroups.has(g.key);
-        html += groupHTML(g, expanded);
-        if (g.round != null && nextRound !== g.round) {
-          html += `
-            <div style="padding:4px 10px; font-size:10px; letter-spacing:0.5px; opacity:0.5; background:#1d1d25;">
-              🔄 ROUND ${g.round}
-            </div>`;
+      let i = 0;
+      while (i < ordered.length) {
+        const g = ordered[i];
+        if (g.round == null) {
+          const expanded = filtering || expandedGroups.has(g.key);
+          html += groupHTML(g, expanded);
+          i++;
+          continue;
         }
-      });
+        const round = g.round;
+        const roundGroups = [];
+        while (i < ordered.length && ordered[i].round === round) { roundGroups.push(ordered[i]); i++; }
+        html += roundContainerHTML(round, roundGroups, filtering);
+      }
 
       // Anchor on the topmost visible row's own element instead of a raw
       // scrollTop pixel offset - the list is newest-first (new content
@@ -3974,58 +4407,188 @@
           renderPanel();
         });
       });
-      host.querySelectorAll("[data-retro-open]").forEach((node) => {
+      host.querySelectorAll("[data-round-toggle]").forEach((node) => {
         node.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          const id = node.dataset.retroOpen;
-          const opening = retroSplitSegId !== id;
-          // A single-segment group's row carries data-anchor-group, not
-          // data-anchor-seg (see the [data-cat-open] handler above, same
-          // ambiguity) - the ✂️ chip lives there too now, so this has to
-          // resolve the same way or the scroll-into-view silently no-ops.
-          const attr = node.closest("[data-anchor-seg]") ? "data-anchor-seg" : "data-anchor-group";
-          closeAllPickers();
-          if (opening) retroSplitSegId = id;
-          retroSplitDurationS = 15;
-          retroSplitFromEnd = true;
-          renderPanel();
-          if (opening) scrollPickerIntoView(attr, id);
-        });
-      });
-      host.querySelectorAll("[data-retro-delta]").forEach((node) => {
-        node.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          const [segId, deltaStr] = node.dataset.retroDelta.split(":");
-          const seg = findSegment(segId);
-          if (!seg) return;
-          const maxS = retroSplitMaxS(seg);
-          retroSplitDurationS = Math.min(maxS, Math.max(1, retroSplitDurationS + Number(deltaStr)));
+          const round = Number(node.dataset.roundToggle);
+          if (collapsedRounds.has(round)) collapsedRounds.delete(round);
+          else collapsedRounds.add(round);
           renderPanel();
         });
       });
-      host.querySelectorAll("[data-retro-dir]").forEach((node) => {
-        node.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          const [, isEndStr] = node.dataset.retroDir.split(":");
-          retroSplitFromEnd = isEndStr === "true";
-          renderPanel();
-        });
-      });
-      host.querySelectorAll("[data-retro-confirm]").forEach((node) => {
-        node.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          const seg = findSegment(node.dataset.retroConfirm);
-          if (!seg) return;
-          const ok = insertRetroactiveSplit(seg, retroSplitDurationS * 1000, retroSplitFromEnd);
-          if (!ok) {
-            toast("Not enough room to split that off.");
+
+      // ---- Cut/merge timeline: selection, scissors cut/carve, merge -----
+      // First click on a block only selects it; a SECOND interaction on the
+      // now-selected block starts a real drag (setPointerCapture on that
+      // same block, matching the header-drag/resize-handle pattern already
+      // used elsewhere in this file - move/up/cancel all target the element
+      // that captured the pointer, so no document-level listener is needed).
+      // A plain click (no real movement) cuts at that position; a drag
+      // selects a span and opens the assignment bar (carveOrMergeBarHTML()).
+      host.querySelectorAll("[data-blk-seg]").forEach((blk) => {
+        const segId = blk.dataset.blkSeg;
+        blk.addEventListener("pointerdown", (ev) => {
+          if (segId !== selectedSegId) {
+            closeAllPickers();
+            selectedSegId = segId;
+            renderPanel();
             return;
           }
-          retroSplitSegId = null;
-          persist();
-          toast("Segment inserted - reassign it below if needed.");
+          const track = blk.closest(".ctp-track");
+          const rect = track.getBoundingClientRect();
+          if (!rect.width) return;
+          trackDrag = { segId, trackEl: track, x0: ev.clientX, startPx: ev.clientX - rect.left, moved: false };
+          blk.setPointerCapture(ev.pointerId);
+        });
+        blk.addEventListener("pointermove", (ev) => {
+          const seg = findSegment(segId);
+          if (!seg || segId !== selectedSegId) return;
+          const track = blk.closest(".ctp-track");
+          const rect = track.getBoundingClientRect();
+          if (!rect.width) return;
+          const g = buildDisplayGroups().find((gr) => gr.key === track.dataset.track);
+          if (!g) return;
+          const span = g.segments.reduce((sum, s) => sum + segMs(s), 0) || 1;
+          const segStart = g.segments.slice(0, g.segments.indexOf(seg)).reduce((sum, s) => sum + segMs(s), 0);
+          const x = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+          track.querySelectorAll(".ctp-band, .ctp-cutline, .ctp-tip").forEach((n) => n.remove());
+          const tip = document.createElement("div");
+          tip.className = "ctp-tip";
+          tip.style.left = `${x}px`;
+          if (trackDrag && trackDrag.segId === segId) {
+            trackDrag.moved = Math.abs(ev.clientX - trackDrag.x0) >= 4;
+            const mark = document.createElement("div");
+            if (!trackDrag.moved) {
+              mark.className = "ctp-cutline";
+              mark.style.left = `${x}px`;
+            } else {
+              mark.className = "ctp-band";
+              mark.style.left = `${Math.min(trackDrag.startPx, x)}px`;
+              mark.style.width = `${Math.abs(x - trackDrag.startPx)}px`;
+            }
+            track.appendChild(mark);
+            const s0 = (Math.min(trackDrag.startPx, x) / rect.width) * span;
+            const s1 = (Math.max(trackDrag.startPx, x) / rect.width) * span;
+            tip.textContent = trackDrag.moved
+              ? `+${formatDuration(Math.round(Math.max(0, s0 - segStart) / 1000))} · ${formatDuration(Math.round((s1 - s0) / 1000))}`
+              : `+${formatDuration(Math.round(Math.max(0, s0 - segStart) / 1000))}`;
+          } else {
+            tip.textContent = `+${formatDuration(Math.round(Math.max(0, (x / rect.width) * span - segStart) / 1000))}`;
+          }
+          track.appendChild(tip);
+        });
+        const endTrackDrag = (ev) => {
+          if (!trackDrag || trackDrag.segId !== segId) return;
+          const track = trackDrag.trackEl;
+          const rect = track.getBoundingClientRect();
+          track.querySelectorAll(".ctp-band, .ctp-cutline, .ctp-tip").forEach((n) => n.remove());
+          const { startPx, moved } = trackDrag;
+          trackDrag = null;
+          if (!rect.width) return;
+          const seg = findSegment(segId);
+          if (!seg) return;
+          const g = buildDisplayGroups().find((gr) => gr.segments.some((s) => s.id === segId));
+          if (!g) return;
+          const span = g.segments.reduce((sum, s) => sum + segMs(s), 0) || 1;
+          const segStart = g.segments.slice(0, g.segments.indexOf(seg)).reduce((sum, s) => sum + segMs(s), 0);
+          const totalMs = segMs(seg);
+          const x = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+          const clampRel = (px) => Math.max(MIN_SEGMENT_MS, Math.min(totalMs - MIN_SEGMENT_MS, (px / rect.width) * span - segStart));
+          if (totalMs < 2 * MIN_SEGMENT_MS) {
+            toast("Too short to cut further.");
+            return;
+          }
+          if (!moved) {
+            const rel = clampRel(x);
+            const openerId = insertRetroactiveSplit(seg, totalMs - rel, true);
+            if (!openerId) { toast("Not enough room to cut there."); return; }
+            reopenGroupContaining(seg.id);
+            selectedSegId = null;
+            markSelectedSessionDirty();
+            persist();
+            toast(`Cut at +${formatDuration(Math.round(rel / 1000))}.`);
+            renderPanel();
+          } else {
+            const r0 = clampRel(Math.min(startPx, x));
+            const r1 = clampRel(Math.max(startPx, x));
+            if (r1 - r0 < MIN_SEGMENT_MS) { toast("That span is too short."); return; }
+            pendingCarve = { segId, startMs: r0, durMs: r1 - r0 };
+            renderPanel();
+          }
+        };
+        blk.addEventListener("pointerup", endTrackDrag);
+        blk.addEventListener("pointercancel", endTrackDrag);
+      });
+
+      host.querySelectorAll("[data-merge-dir]").forEach((node) => {
+        node.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (node.classList.contains("off")) return;
+          const dir = Number(node.dataset.mergeDir);
+          const g = buildDisplayGroups().find((gr) => gr.segments.some((s) => s.id === selectedSegId));
+          if (!g) return;
+          const idx = g.segments.findIndex((s) => s.id === selectedSegId);
+          const otherIdx = idx + dir;
+          if (otherIdx < 0 || otherIdx >= g.segments.length) return;
+          const [prevSeg, nextSeg] = dir < 0 ? [g.segments[otherIdx], g.segments[idx]] : [g.segments[idx], g.segments[otherIdx]];
+          mergePair = { prevId: prevSeg.id, nextId: nextSeg.id };
           renderPanel();
         });
+      });
+      // Drag-to-merge from the ⠿ handle: same setPointerCapture pattern as
+      // the timeline blocks above, but the handle itself never moves - it
+      // just watches, via elementFromPoint(), which neighboring block the
+      // pointer is currently over.
+      host.querySelectorAll("[data-merge-hold]").forEach((hold) => {
+        hold.addEventListener("pointerdown", (ev) => {
+          ev.stopPropagation();
+          mergeDragActive = true;
+          hold.setPointerCapture(ev.pointerId);
+        });
+        hold.addEventListener("pointermove", (ev) => {
+          if (!mergeDragActive) return;
+          host.querySelectorAll(".ctp-blk-mtarget").forEach((b) => b.classList.remove("ctp-blk-mtarget"));
+          const targetBlk = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.("[data-blk-seg]");
+          if (!targetBlk) return;
+          const g = buildDisplayGroups().find((gr) => gr.segments.some((s) => s.id === selectedSegId));
+          if (!g) return;
+          const i = g.segments.findIndex((s) => s.id === selectedSegId);
+          const j = g.segments.findIndex((s) => s.id === targetBlk.dataset.blkSeg);
+          if (j >= 0 && Math.abs(i - j) === 1) targetBlk.classList.add("ctp-blk-mtarget");
+        });
+        const endHold = (ev) => {
+          if (!mergeDragActive) return;
+          mergeDragActive = false;
+          host.querySelectorAll(".ctp-blk-mtarget").forEach((b) => b.classList.remove("ctp-blk-mtarget"));
+          const targetBlk = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.("[data-blk-seg]");
+          if (!targetBlk) return;
+          const g = buildDisplayGroups().find((gr) => gr.segments.some((s) => s.id === selectedSegId));
+          if (!g) return;
+          const i = g.segments.findIndex((s) => s.id === selectedSegId);
+          const j = g.segments.findIndex((s) => s.id === targetBlk.dataset.blkSeg);
+          if (j < 0 || Math.abs(i - j) !== 1) return;
+          const [prevSeg, nextSeg] = i < j ? [g.segments[i], g.segments[j]] : [g.segments[j], g.segments[i]];
+          mergePair = { prevId: prevSeg.id, nextId: nextSeg.id };
+          renderPanel();
+        };
+        hold.addEventListener("pointerup", endHold);
+        hold.addEventListener("pointercancel", endHold);
+      });
+
+      host.querySelectorAll("[data-carve-cat]").forEach((node) => {
+        node.addEventListener("click", (ev) => { ev.stopPropagation(); finishCarve(node.dataset.carveCat, null); });
+      });
+      host.querySelectorAll("[data-carve-owner]").forEach((node) => {
+        node.addEventListener("click", (ev) => { ev.stopPropagation(); finishCarve("player", node.dataset.carveOwner); });
+      });
+      host.querySelectorAll("[data-carve-cancel]").forEach((node) => {
+        node.addEventListener("click", (ev) => { ev.stopPropagation(); pendingCarve = null; renderPanel(); });
+      });
+      host.querySelectorAll("[data-merge-confirm]").forEach((node) => {
+        node.addEventListener("click", (ev) => { ev.stopPropagation(); finishMerge(node.dataset.mergeConfirm); });
+      });
+      host.querySelectorAll("[data-merge-cancel]").forEach((node) => {
+        node.addEventListener("click", (ev) => { ev.stopPropagation(); mergePair = null; renderPanel(); });
       });
     }
 
@@ -4184,7 +4747,7 @@
       parseHexRgb, darkenHex, relLuminance, labelColorOn, hashToHex, hslToHex, pct,
       PC_ACTOR_TYPE, isPcActorType, hasCombatContext, resolvedOwner, isPlayerControlled,
       isRealTurn, isTurnStart, opensDisplayGroup, segMs, defaultCategory,
-      MIN_SEGMENT_MS, canRetroSplit, adjustSegmentBoundary,
+      MIN_SEGMENT_MS, canRetroSplit, adjustSegmentBoundary, isQuickTurnCorrection,
       MAX_BAR_ENTITIES, orderAndShade, capEntities, mergeAlienEntities,
       gaussianRandom, randomGaussianDurationMs,
       lastLiveOwnerByCombatant, effectiveOwner, npcAggregate, categoryTotals,
