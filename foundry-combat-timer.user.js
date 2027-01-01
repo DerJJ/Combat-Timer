@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Foundry VTT Combat Timer
 // @namespace    https://local.private/
-// @version      0.2
+// @version      0.3
 // @author       DerJJ/Umek
 // @description  Persistent, segmented combat time tracking with an adjustable archived-session history plus a long-term campaign log, automatic new session on combat start, dummy data button, Player/GM/Team/Setup/Ignore categorization with manual reassignment, player/GM colors, JSON export/import, and eight self-roll chat reports (bar chart, player list, round pacing, fun facts, GM overhead, recent combats, pauses, campaign trend) for dnd5e & pf2e
 // @match        https://YOUR-SERVER-1.example.com/*
@@ -140,8 +140,20 @@
   function isRealTurn(seg) {
     return hasCombatContext(seg) && (!seg.defeated || isPcActorType(seg.actorType));
   }
+  // "backtrack" (see switchTurn()) opens its own genuine slot here, same as
+  // a plain turn - it no longer reattaches to the revisited combatant's own
+  // earlier slot (that would extend that slot's end arbitrarily far into
+  // the future, which could push it past a LATER turn's own start and
+  // produce a nonsensical negative gap in betweenTurnStats()). It's
+  // presumptively GM reorganization time, not anyone's personal turn -
+  // defaultCategory() defaults it to "gm" regardless of ownership, which is
+  // what actually keeps it out of turnCount/personal stats by default
+  // (perCombatantStats()'s turnCount only counts a "player"-category
+  // opener) - a human who recognizes real decision-making happened during
+  // one can still recategorize it to "Player" via the normal picker, and it
+  // becomes a genuine, correctly-credited extra turn for them.
   function isTurnStart(seg) {
-    return seg.trigger === "turn" || seg.trigger === "resume";
+    return seg.trigger === "turn" || seg.trigger === "resume" || seg.trigger === "backtrack";
   }
   // Segments that should still open their own fresh row/group in the
   // segment LIST even though they don't open a fresh turn SLOT for stats
@@ -177,6 +189,18 @@
       && (nowMs - priorThisRound.start) < thresholdMs;
   }
 
+  // Same "nothing was genuinely reordered" signal as isQuickTurnCorrection(),
+  // for the wider window past it where the correction still gets folded away
+  // by default - just recoverably (switchTurn() shows an Undo toast) instead
+  // of discarded outright. `foldThresholdMs` is the same value passed to
+  // isQuickTurnCorrection() - this only applies once that's already false,
+  // i.e. strictly the [foldThresholdMs, softFoldThresholdMs) window.
+  function isSoftTurnCorrection(priorThisRound, newInitiative, nowMs, foldThresholdMs, softFoldThresholdMs) {
+    if (!priorThisRound || priorThisRound.initiative !== newInitiative) return false;
+    const elapsed = nowMs - priorThisRound.start;
+    return elapsed >= foldThresholdMs && elapsed < softFoldThresholdMs;
+  }
+
   // Floor for any manual time-editing operation (boundary trade, a
   // timeline-carved segment, or a merge - see the segment-list's "⋯"
   // control and its cut/merge timeline) - neither side of a trade, a newly
@@ -193,36 +217,11 @@
   function canRetroSplit(seg) {
     return seg.end != null && segMs(seg) >= 2 * MIN_SEGMENT_MS;
   }
-  // Shifts the shared boundary between two adjacent, CLOSED segments by
-  // deltaMs (positive = later) - trades time between two EXISTING segments,
-  // never creates or destroys any. Clamped so neither side's own duration
-  // drops below MIN_SEGMENT_MS. Returns the actually-applied delta (0 if
-  // the pair isn't genuinely adjacent, or either is still running).
-  function adjustSegmentBoundary(prevSeg, nextSeg, deltaMs) {
-    if (!prevSeg || !nextSeg || prevSeg.end == null || nextSeg.end == null) return 0;
-    if (prevSeg.end !== nextSeg.start) return 0; // not actually contiguous
-    const prevDur = prevSeg.end - prevSeg.start;
-    const nextDur = nextSeg.end - nextSeg.start;
-    // MIN_SEGMENT_MS is only enforced going forward, by this function - a
-    // segment from ordinary tracking (a quick split, an instant defeated-NPC
-    // skip) can already be shorter than it. Clamping the two bounds to 0
-    // (rather than leaving them signed) is what keeps that case sane: a side
-    // that's already too short can still be grown (fixing it), but can never
-    // be shrunk further - without the Math.min(0, ...)/Math.max(0, ...), an
-    // already-negative (prevDur - MIN) bound flips positive and the clamp
-    // below can silently reverse the sign of the click that triggered it.
-    const minDelta = Math.min(0, -(prevDur - MIN_SEGMENT_MS));
-    const maxDelta = Math.max(0, nextDur - MIN_SEGMENT_MS);
-    const clamped = Math.max(minDelta, Math.min(maxDelta, deltaMs));
-    if (clamped === 0) return 0;
-    prevSeg.end += clamped;
-    nextSeg.start += clamped;
-    return clamped;
-  }
 
   const SETUP_PAUSE_THRESHOLD_MS = 5000; // a pause right after a short prior segment is likely a round-boundary pause, not a mid-decision one - default; user-adjustable via ui.setupPauseThresholdMs (see Settings)
-  // Setup is a GM-only category (see CATEGORY_META in init()) - a segment
-  // with a player owner can never default to, or inherit, "setup".
+  // Setup defaults to GM-owned segments only - a segment with a player
+  // owner never AUTOMATICALLY defaults to, or inherits, "setup" here. A
+  // human can still manually apply it to any segment via categoryPickerHTML().
   function defaultCategory(trigger, prevSegment, ownerId, threshold = SETUP_PAUSE_THRESHOLD_MS) {
     if (trigger === "pause") {
       const gmOwned = !ownerId;
@@ -235,6 +234,16 @@
       }
       return gmOwned ? "setup" : "player";
     }
+    // A backward move slow enough that isQuickTurnCorrection() didn't
+    // already discard it outright is presumptively the GM taking real time
+    // to reorganize the tracker, not that combatant's own decision-time -
+    // defaults to "gm" regardless of ownership (unlike every other trigger,
+    // where an owned combatant defaults to "player"), which is what keeps
+    // it out of turnCount/personal stats by default even though it's a
+    // genuine isTurnStart() slot of its own. Still just a default - a human
+    // who recognizes real activity happened can recategorize it to
+    // "Player" via the normal picker, same as any other segment.
+    if (trigger === "backtrack") return "gm";
     // A genuinely unowned combatant's own turn is the GM's by default - not
     // "player" - so the category chip reads correctly the moment a
     // monster's turn starts (see effectiveOwner()/countsForGM() in init()).
@@ -428,39 +437,43 @@
     const slots = [];
     let afterIgnored = false;
     // Each combatant's own most recent slot, keyed by "combatantId:round" -
-    // lets a "backtrack" or "delay-resume" segment (see switchTurn()) reattach
-    // to the turn it's actually continuing/completing, instead of bleeding
-    // into whatever slot merely happens to be last-open, which can easily
-    // belong to a completely different combatant (a GM revisiting Alice's
-    // already-finished turn while Bob's turn is currently running must not
-    // stretch Bob's slot.end, or credit Alice's own time as her own
-    // "out-of-turn" redirect just because it landed in Bob's slot).
-    // Keyed by round rather than cleared on a round boundary: a
-    // "backtrack"/"delay-resume" segment can itself carry an EARLIER round
-    // than its chronological neighbors (the GM can navigate back a full
-    // round, not just within one), so "did the last segment's round change"
-    // is not a safe signal for "we've moved on and this entry is stale."
+    // lets a "delay-resume" segment (see switchTurn()) reattach to the turn
+    // it's actually completing, instead of bleeding into whatever slot
+    // merely happens to be last-open, which can easily belong to a
+    // completely different combatant. "backtrack" does NOT use this
+    // anymore - it opens its own independent slot (isTurnStart() includes
+    // it) rather than reattaching to the revisited combatant's own earlier
+    // one, since it's presumptively GM reorganization time, not a
+    // continuation of their turn - see defaultCategory()'s "gm" default for
+    // it. Reattaching used to also mean a slow backtrack could stretch that
+    // combatant's own earlier slot arbitrarily far into the future,
+    // sometimes past a LATER turn's own start - a structurally nonsensical
+    // negative gap in betweenTurnStats(). Keyed by round rather than
+    // cleared on a round boundary: a "delay-resume" segment can itself
+    // carry an EARLIER round than its chronological neighbors (the GM can
+    // navigate back a full round, not just within one), so "did the last
+    // segment's round change" is not a safe signal for "this entry is
+    // stale."
     const openSlotByKey = new Map();
     for (const seg of segs) {
       if (seg.category === "ignore") {
         // A wall-clock gap someone manually marked as not real time (e.g.
         // the session resumed days later) - never becomes part of any
         // slot, never lets one slot span across it, and - same reasoning -
-        // never lets a pending delay/backtrack reattach across it either.
+        // never lets a pending delay reattach across it either.
         afterIgnored = true;
         openSlotByKey.clear();
         continue;
       }
       const key = seg.combatantId != null && seg.round != null ? `${seg.combatantId}:${seg.round}` : null;
-      if ((seg.trigger === "delay-resume" || seg.trigger === "backtrack") && key && openSlotByKey.has(key)) {
-        // Not a new turn - this combatant either delayed earlier in the
-        // round and is now taking the turn they held open, or is being
-        // revisited to correct a mistake. Extend the slot they already
-        // have: this segment still counts as in-turn time (it's matched
-        // against the same designatedOwner in perCombatantStats()), and the
-        // slot's end - what turnWindowStats()/betweenTurnStats() measure
-        // turn-to-turn gaps from - becomes THIS segment's end, not
-        // whichever segment last extended it.
+      if (seg.trigger === "delay-resume" && key && openSlotByKey.has(key)) {
+        // Not a new turn - this combatant delayed earlier in the round and
+        // is now taking the turn they held open. Extend the slot they
+        // already have: this segment still counts as in-turn time (it's
+        // matched against the same designatedOwner in perCombatantStats()),
+        // and the slot's end - what turnWindowStats()/betweenTurnStats()
+        // measure turn-to-turn gaps from - becomes THIS segment's end, not
+        // the announcement's.
         const slot = openSlotByKey.get(key);
         slot.end = seg.end ?? Date.now();
         slot.segments.push(seg);
@@ -481,6 +494,24 @@
     return slots;
   }
 
+  // Whether a slot contains any of its OWN designated owner's genuine
+  // decision-time - used to decide "does this count as one of their real
+  // turns" without requiring that time to sit specifically on the slot's
+  // first segment. A turn commonly opens with a few seconds of nothing
+  // happening (the moment Foundry advances to them, before they've reacted)
+  // followed by a pause - recategorizing that opening sliver (and the
+  // pause) to "team"/"setup" is the obvious, correct call for a human to
+  // make, and shouldn't require knowing that the FIRST segment specifically
+  // is what perCombatantStats()/ownTurnSlotsByOwner() used to key off of.
+  // Checking the whole slot instead of just its opener also already does
+  // the right thing for a "backtrack" slot (which defaults to "gm" and
+  // typically has only that one segment) - it counts once a human
+  // recategorizes THAT segment to "player", same as before, since resolvedOwner()
+  // reads overrideOwnerId/ownerId directly rather than trusting a fixed position.
+  function slotHasOwnPlayerTime(slot) {
+    return slot.segments.some((seg) => seg.category === "player" && resolvedOwner(seg) === slot.designatedOwner);
+  }
+
   // Shared by betweenTurnStats() and turnWindowStats(): each player's own
   // real turn-opening slots, grouped by owner, plus the whole session's
   // span. A slot's designatedOwner comes straight from the opening
@@ -491,7 +522,7 @@
     const slots = buildTurnSlots(segs);
     const byOwner = new Map();
     for (const s of slots) {
-      if (!s.designatedOwner || s.segments[0].category !== "player" || !isRealTurn(s.segments[0]) || !isTurnStart(s.segments[0])) continue;
+      if (!s.designatedOwner || !isRealTurn(s.segments[0]) || !isTurnStart(s.segments[0]) || !slotHasOwnPlayerTime(s)) continue;
       if (!byOwner.has(s.designatedOwner)) byOwner.set(s.designatedOwner, []);
       byOwner.get(s.designatedOwner).push(s);
     }
@@ -727,6 +758,47 @@
     return seg.category === "player" && hasCombatContext(seg);
   }
 
+  // A table full of same-named tokens (three "Shadow Fey" mooks sharing one
+  // Actor, say) is common, and every per-entity breakdown below is keyed by
+  // combatantId - so the underlying numbers are already correctly kept
+  // separate, but the rendered label has nothing to tell two same-named
+  // rows apart, reading like a merge even though nothing was ever combined.
+  // Assigns a stable "A"/"B"/"C"... suffix to a combatantId only when it
+  // shares an exact combatantName with another combatant THIS session,
+  // ordered by earliest segment.start (whoever showed up first is "A") -
+  // computed once from the whole session's raw segments, not from whatever
+  // subset or sort order one particular report's own aggregator happens to
+  // use, so the same creature reads as the same letter in every report it
+  // shows up in. This deliberately doesn't read a token-labeling module's
+  // own data (e.g. Niks' Token Tags) - hard constraint #2 rules out a chat
+  // report depending on anything its eventual viewer might not have - but
+  // uses the same A/B/C convention on purpose, so a table that's adopted
+  // letter-tagged tokens sees the two line up anyway, coincidentally or not.
+  function disambiguatorsByCombatant(segs) {
+    const firstSeen = new Map(); // combatantId -> { name, start }
+    for (const seg of segs) {
+      if (seg.combatantId == null) continue;
+      const cur = firstSeen.get(seg.combatantId);
+      if (!cur || seg.start < cur.start) firstSeen.set(seg.combatantId, { name: seg.combatantName, start: seg.start });
+    }
+    const byName = new Map(); // name -> [{ combatantId, start }, ...]
+    for (const [combatantId, { name, start }] of firstSeen) {
+      if (!byName.has(name)) byName.set(name, []);
+      byName.get(name).push({ combatantId, start });
+    }
+    const letters = new Map(); // combatantId -> "A" | "B" | ... (only set for a name shared by 2+ combatants)
+    for (const entries of byName.values()) {
+      if (entries.length < 2) continue;
+      entries.sort((a, b) => a.start - b.start);
+      entries.forEach((e, i) => letters.set(e.combatantId, String.fromCharCode(65 + i)));
+    }
+    return letters;
+  }
+  function disambiguatedName(name, combatantId, letters) {
+    const letter = letters.get(combatantId);
+    return letter ? `${name} ${letter}` : name;
+  }
+
   // Combined GM total: monster-turn time (not reassigned away) PLUS any
   // segment explicitly recategorized as "gm". byEntity lets buildBarsContent()
   // render the GM bar as a stack of per-monster segments, same as a player's
@@ -734,6 +806,7 @@
   // unlike a player, the GM has no single "own turn" to fence an average by.
   function gmTotalStats(segs) {
     const lastLiveOwner = lastLiveOwnerByCombatant(segs);
+    const letters = disambiguatorsByCombatant(segs);
     const byEntity = new Map();
     let ms = 0;
     for (const seg of segs) {
@@ -741,7 +814,7 @@
       const segDurMs = segMs(seg);
       ms += segDurMs;
       if (!byEntity.has(seg.combatantId)) {
-        byEntity.set(seg.combatantId, { combatantId: seg.combatantId, name: seg.combatantName, ms: 0 });
+        byEntity.set(seg.combatantId, { combatantId: seg.combatantId, name: disambiguatedName(seg.combatantName, seg.combatantId, letters), ms: 0 });
       }
       byEntity.get(seg.combatantId).ms += segDurMs;
     }
@@ -760,6 +833,7 @@
   // instead of it silently appearing as if it were one more monster.
   function gmOverheadStats(segs) {
     const lastLiveOwner = lastLiveOwnerByCombatant(segs);
+    const letters = disambiguatorsByCombatant(segs);
     let manualMs = 0;
     const byMonster = new Map();
     for (const seg of segs) {
@@ -770,7 +844,7 @@
         continue;
       }
       if (!byMonster.has(seg.combatantId)) {
-        byMonster.set(seg.combatantId, { combatantId: seg.combatantId, name: seg.combatantName, ms: 0 });
+        byMonster.set(seg.combatantId, { combatantId: seg.combatantId, name: disambiguatedName(seg.combatantName, seg.combatantId, letters), ms: 0 });
       }
       byMonster.get(seg.combatantId).ms += ms;
     }
@@ -931,9 +1005,10 @@
     // Team and Setup are categories, not people. Setup used to reuse the GM's
     // color (getCombatantColor(null)), which made two adjacent bars in the same
     // chat report identical and unidentifiable. Team stays genuinely
-    // person-independent (shared/group time); Setup is GM-only by definition
-    // (see defaultCategory()/categoryPickerHTML()) but keeps its own row and
-    // color rather than folding into the GM bar, for that same legibility reason.
+    // person-independent (shared/group time); Setup defaults to GM-owned
+    // segments only (see defaultCategory()) but can be manually applied to
+    // any segment via categoryPickerHTML(), and keeps its own row and color
+    // rather than folding into the GM bar, for that same legibility reason.
     const TEAM_COLOR = "#383E42";
     const SETUP_COLOR = "#6b6f74";
 
@@ -980,6 +1055,8 @@
       return `ctp-ui-${game.world?.id ?? "default"}-${game.user?.id ?? "default"}`;
     }
     const UI_DEFAULTS = {
+      // false = minimized to the ⚔️ button. Restored on load, see buildPanel().
+      panelOpen: true,
       left: null, top: 60, panelWidth: 300, segHeight: 240, summaryOpen: false, maxArchivedSessions: 10,
       // Shared "this is noise, not real tracked time" floor for two
       // otherwise-unrelated situations: a pause this short (toggle lag, a
@@ -990,6 +1067,12 @@
       // setting/stepper rather than two, since both describe the same idea
       // at the same rough timescale.
       shortMergeThresholdMs: 3000,
+      // Upper bound of the wider "still probably noise, but recoverably"
+      // window - see isSoftTurnCorrection()/switchTurn(). Must stay >=
+      // shortMergeThresholdMs to mean anything; if a user drags it below,
+      // that window is simply empty and every correction past
+      // shortMergeThresholdMs classifies normally again.
+      backtrackRecoverableThresholdMs: 30000,
       setupPauseThresholdMs: SETUP_PAUSE_THRESHOLD_MS,
     };
     // Past this, each further +5 step needs an explicit confirm - each
@@ -1392,25 +1475,28 @@
     }
 
     // Recombines two adjacent, closed segments into one - the inverse of a
-    // split, and a genuinely new capability (there was previously no way to
-    // undo an over-eager cut short of re-trading the whole boundary back via
-    // adjustSegmentBoundary(), which can only ever shrink one side toward
-    // zero, never actually eliminate it). Only offered between segments that
-    // are genuinely contiguous (prevSeg.end === nextSeg.start) AND in the
-    // same round (crossing a round boundary would corrupt buildTurnSlots()'s
-    // round accounting the same way a stray reorder would) AND both already
-    // closed - the live segment already has its own Split button and isn't a
-    // merge partner here, same "CLOSED segments only" scoping
-    // insertRetroactiveSplit()/adjustSegmentBoundary() already use.
+    // split. Only offered between segments that are genuinely contiguous
+    // (prevSeg.end === nextSeg.start) AND in the same round (crossing a
+    // round boundary would corrupt buildTurnSlots()'s round accounting the
+    // same way a stray reorder would) AND both already closed - the live
+    // segment already has its own Split button and isn't a merge partner
+    // here, same "CLOSED segments only" scoping insertRetroactiveSplit()
+    // already uses.
     // `ownerSeg` (prevSeg or nextSeg) is whichever side's identity survives -
     // category, overrideOwnerId, combatantId/Name, ownerId, actorType/Id,
     // defeated, turnIndex all come from it via the makeSegment() spread. The
-    // merged segment always inherits prevSeg's own start time AND prevSeg's
-    // own trigger, regardless of which side's identity won - it occupies the
-    // earlier, structurally-opening position, the same principle
-    // insertRetroactiveSplit()'s fromEnd:false branch already uses for a
-    // newly-first piece. Returns the merged segment's id, or null if the
-    // pair isn't a valid merge target.
+    // merged segment always spans prevSeg's start through nextSeg's end, and
+    // takes EVERY field from ownerSeg - trigger included - via the
+    // makeSegment() spread. Trigger has to follow the same identity that
+    // wins, not always prevSeg's: a "turn"/"resume"/"delay-resume" trigger
+    // is only meaningful in the context of the specific combatant it
+    // belongs to (lastSegmentForCombatantInRound()/buildTurnSlots()'s
+    // openSlotByKey are both keyed by combatantId+round) - forcing prevSeg's
+    // structural trigger onto a merged segment that took nextSeg's identity
+    // (a different combatant entirely, e.g. merging across a "backtrack")
+    // would fabricate a phantom turn slot for whoever prevSeg's trigger
+    // implied, opened under someone else's identity. Returns the merged
+    // segment's id, or null if the pair isn't a valid merge target.
     function mergeSegments(prevSeg, nextSeg, ownerSeg) {
       if (!prevSeg || !nextSeg || prevSeg.end == null || nextSeg.end == null) return null;
       if (prevSeg.end !== nextSeg.start) return null;
@@ -1418,19 +1504,24 @@
       const { segs } = getSelectedSessionData();
       const idx = segs.indexOf(prevSeg);
       if (idx === -1 || segs.indexOf(nextSeg) !== idx + 1) return null;
-      const merged = makeSegment({ ...ownerSeg, id: uid(), start: prevSeg.start, end: nextSeg.end, trigger: prevSeg.trigger });
+      const merged = makeSegment({ ...ownerSeg, id: uid(), start: prevSeg.start, end: nextSeg.end });
       segs.splice(idx, 2, merged);
       markSelectedSessionDirty();
       return merged.id;
     }
     // Two segments merge "for free" (no picker) exactly when they'd already
     // display identically - same category, same effective owner, same
-    // technical combatant. Anything else needs an explicit choice of which
+    // technical combatant - AND actually satisfy mergeSegments()'s own
+    // round-equality guard, so this fast path is never offered for a merge
+    // that would just fail with a "couldn't merge those" toast (a backtrack
+    // segment can carry an earlier round than its chronological neighbor -
+    // same category/owner/combatant is not enough on its own to promise a
+    // successful merge). Anything else needs an explicit choice of which
     // identity survives (renderSegments()'s merge-confirm bar branches on
     // this) - merging silently would either drop a manual reassignment or a
     // category flag without anyone choosing that.
     function segmentsHaveSameIdentity(a, b) {
-      return a.category === b.category && a.overrideOwnerId === b.overrideOwnerId && a.combatantId === b.combatantId;
+      return a.category === b.category && a.overrideOwnerId === b.overrideOwnerId && a.combatantId === b.combatantId && a.round === b.round;
     }
 
     // Carves a brand-new segment out of an arbitrary [startMs, startMs+durMs)
@@ -1461,12 +1552,22 @@
     function carveSpan(seg, startMs, durMs, category, overrideOwnerId) {
       if (!seg || seg.end == null) return null;
       const totalDur = seg.end - seg.start;
+      const originalStart = seg.start;
       const tailRemainder = totalDur - startMs - durMs;
       if (tailRemainder > 0 && !insertRetroactiveSplit(seg, tailRemainder, true)) return null;
       if (startMs > 0 && !insertRetroactiveSplit(seg, startMs, false)) return null;
       seg.category = category;
       seg.overrideOwnerId = overrideOwnerId ?? null;
       markSelectedSessionDirty();
+      // Each insertRetroactiveSplit() call clamps its own cut to
+      // MIN_SEGMENT_MS rather than failing outright when the exact request
+      // would leave one side too short - two clamped cuts in sequence can
+      // silently land seg on a different span than what was actually
+      // requested. Surface it rather than pretending the exact span was
+      // honored - the safety floor still wins, the user just gets told.
+      if (seg.start - originalStart !== startMs || segMs(seg) !== durMs) {
+        toast(`Adjusted slightly to keep both sides at least ${formatDuration(Math.round(MIN_SEGMENT_MS / 1000))}.`);
+      }
       return seg.id;
     }
 
@@ -1593,6 +1694,105 @@
       return null;
     }
 
+    // Anyone Foundry's tracker jumped straight past, within the same round,
+    // without ever making them `combat.combatant` themselves - a
+    // system-level auto-skip (PF2e: knocked unconscious before their own
+    // turn, reinserted right after whoever downed them) otherwise leaves no
+    // trace at all. Compares the PREVIOUS combatant's position in the
+    // CURRENT `combat.turns` array (not a remembered index - the array
+    // itself can resort) against the new one; only within the same round,
+    // since the order can legitimately reshuffle across a round boundary,
+    // making a cross-round position comparison unreliable (skipped this
+    // scope for now - the rarer case anyway). Each skipped combatant gets
+    // an instant "turn" of their own via a plain open+immediately-close
+    // cycle - real turn credit, ~0 duration, the same treatment a defeated
+    // NPC's instant-skip already gets (and if the reason they were skipped
+    // IS being defeated, isRealTurn() already excludes them from turn
+    // averages the same way, with no special-casing needed here) - so every
+    // other field (ownerId, actorType, initiative, defeated...) is
+    // populated exactly the way openSegment() always populates it.
+    // turnIndex ends up wrong for these (openSegment() always reads the
+    // CURRENT combat.turn, not this combatant's own actual position) - left
+    // as-is since nothing reads turnIndex today, only round/combatantId do.
+    function recordSkippedCombatants(combat, prevCombatantId, prevRound) {
+      if (!prevCombatantId || combat?.round !== prevRound) return;
+      const turns = combat?.turns;
+      const newIdx = combat?.turn;
+      if (!turns || newIdx == null) return;
+      const prevIdx = turns.findIndex((c) => c.id === prevCombatantId);
+      if (prevIdx === -1 || newIdx <= prevIdx + 1) return; // nothing skipped
+      for (const combatant of turns.slice(prevIdx + 1, newIdx)) {
+        openSegment("turn", combatant, combat);
+        currentSegment.end = currentSegment.start;
+        closeSegment();
+      }
+    }
+
+    // Shared by both the silent (tier 1) and recoverable (tier 2) fold
+    // paths in switchTurn() below - discards priorThisRound and everything
+    // recorded after it (an innocent bystander combatant skipped past
+    // entirely, say) plus whatever's currently running, and reopens this
+    // combatant's turn from scratch, back-dated to when the episode actually
+    // began. `recoverable` additionally snapshots what got discarded and
+    // shows an Undo toast that can restore it (see undoTurnCorrectionFold())
+    // - only worth the bookkeeping for tier 2, where there's real doubt
+    // about whether this was actually a genuine backtrack.
+    function foldTurnCorrection(combat, priorThisRound, recoverable) {
+      const idx = segments.indexOf(priorThisRound);
+      const removed = idx !== -1 ? segments.splice(idx) : [];
+      // currentSegment (whoever we jumped ahead to) was never pushed to
+      // `segments` - captured here, closed as of right now, or it's lost
+      // the moment currentSegment is reassigned below.
+      const abandoned = currentSegment ? { ...currentSegment, end: Date.now() } : null;
+      liveDirty = true;
+      currentSegment = null;
+      openSegment("turn", combat?.combatant ?? null, combat);
+      currentSegment.start = priorThisRound.start;
+      if (recoverable) {
+        const snapshot = {
+          removed,
+          abandoned,
+          newSegId: currentSegment.id,
+          combatId: combat?.id ?? null,
+        };
+        toast(
+          `Folded a quick turn-order correction into ${currentSegment.combatantName}'s turn.`,
+          "Undo",
+          () => undoTurnCorrectionFold(snapshot),
+          60000,
+        );
+      }
+    }
+
+    // Reverses foldTurnCorrection(recoverable=true): puts back whatever it
+    // discarded (in their original chronological order, right before the
+    // segment it opened in their place), and relabels that segment
+    // "backtrack" - i.e. reconstructs exactly what switchTurn() would have
+    // recorded had the fold never happened. Silently gives up if a new
+    // encounter has started since (archiveSessionIfNeeded() already moved
+    // this combat's data to an archived session, so there's nothing live
+    // left to patch) - a stale 60-second-old Undo button is a much smaller
+    // problem than corrupting an unrelated session's data.
+    function undoTurnCorrectionFold(snapshot) {
+      const liveCombatId = currentSegment?.combatId ?? segments[segments.length - 1]?.combatId ?? null;
+      if (liveCombatId !== snapshot.combatId) return;
+      const restored = snapshot.abandoned ? [...snapshot.removed, snapshot.abandoned] : snapshot.removed;
+      if (!restored.length) return;
+      const insertAt = segments.findIndex((s) => s.id === snapshot.newSegId);
+      segments.splice(insertAt === -1 ? segments.length : insertAt, 0, ...restored);
+      const target = currentSegment?.id === snapshot.newSegId
+        ? currentSegment
+        : segments.find((s) => s.id === snapshot.newSegId);
+      if (target) {
+        target.trigger = "backtrack";
+        target.category = defaultCategory("backtrack", null, target.ownerId);
+      }
+      liveDirty = true;
+      persist();
+      toast("Restored as a backtrack.");
+      renderPanel();
+    }
+
     function switchTurn(combat) {
       const newCombatId = combat?.id ?? null;
       const hasExistingData = !!currentSegment || segments.length > 0;
@@ -1607,13 +1807,18 @@
       // Foundry's turn tracker can visit the same round-position twice for
       // reasons that mean very different things:
       // - Both the GM and a player clicking "next turn" within a moment of
-      //   each other skips a combatant entirely, caught and reverted within
-      //   a few seconds - see isQuickTurnCorrection() below. Not worth
-      //   "backtrack"'s own bookkeeping at all.
-      // - A GM navigating backward to fix a mistake further out than that
-      //   quick window (revisiting a combatant who already had a real turn
-      //   this round, nothing about their own position actually changed) -
-      //   not a genuinely new turn, see "backtrack" in
+      //   each other skips a combatant entirely. If the GM catches and
+      //   reverts it within ui.shortMergeThresholdMs, it's discarded
+      //   outright - see isQuickTurnCorrection(). A slower catch, up to
+      //   ui.backtrackRecoverableThresholdMs, gets the same treatment but
+      //   recoverably (an Undo toast) - see isSoftTurnCorrection() and
+      //   foldTurnCorrection(). Neither is worth "backtrack"'s own
+      //   bookkeeping - most of the time it's just the DM reorganizing the
+      //   tracker, not a real second turn for anyone.
+      // - A GM navigating backward to fix a mistake further out than either
+      //   of those windows (revisiting a combatant who already had a real
+      //   turn this round, nothing about their own position actually
+      //   changed) - not a genuinely new turn, see "backtrack" in
       //   isTurnStart()/buildDisplayGroups().
       // - A genuine mid-round reorder - PF2e's rule that a defeated PC's
       //   remaining turn relocates to right after whoever downed them, or a
@@ -1635,27 +1840,31 @@
       const newInitiative = combat?.combatant?.initiative ?? null;
       const priorThisRound = lastSegmentForCombatantInRound(newCombatantId, newRound);
 
-      if (isQuickTurnCorrection(priorThisRound, newInitiative, Date.now(), ui.shortMergeThresholdMs)) {
-        // Discard the whole confused episode - priorThisRound and every
-        // segment recorded after it (an innocent bystander combatant this
-        // skipped past entirely, say), plus whatever's currently running -
-        // and reopen this combatant's turn from scratch, back-dated to when
-        // the episode actually began, as a perfectly ordinary turn. It was
-        // never really anyone else's turn or a second turn for this
+      const nowMs = Date.now();
+      if (isQuickTurnCorrection(priorThisRound, newInitiative, nowMs, ui.shortMergeThresholdMs)) {
+        // It was never really anyone else's turn or a second turn for this
         // combatant; it was one turn that started a little chaotically.
-        const idx = segments.indexOf(priorThisRound);
-        if (idx !== -1) segments.splice(idx);
-        liveDirty = true;
-        currentSegment = null;
-        openSegment("turn", combat?.combatant ?? null, combat);
-        currentSegment.start = priorThisRound.start;
+        foldTurnCorrection(combat, priorThisRound, false);
+        return;
+      }
+      if (isSoftTurnCorrection(priorThisRound, newInitiative, nowMs, ui.shortMergeThresholdMs, ui.backtrackRecoverableThresholdMs)) {
+        // Same treatment, but slow enough that it might actually have been
+        // a genuine backtrack - fold it for now, with an Undo toast in case
+        // that guess is wrong.
+        foldTurnCorrection(combat, priorThisRound, true);
         return;
       }
 
       const trigger = !priorThisRound ? "turn"
         : priorThisRound.initiative !== newInitiative ? "delay-resume"
         : "backtrack";
+      // Captured before closeSegment() clears currentSegment - needed by
+      // recordSkippedCombatants() below to find the previous combatant's
+      // own position in the current combat.turns array.
+      const prevCombatantId = currentSegment?.combatantId ?? null;
+      const prevRound = currentSegment?.round ?? null;
       closeSegment();
+      recordSkippedCombatants(combat, prevCombatantId, prevRound);
       openSegment(trigger, combat?.combatant ?? null, combat);
     }
 
@@ -1753,10 +1962,15 @@
       // out-of-turn credit's entity is whichever combatant actually did the
       // acting (e.g. the monster a redirected defeated-NPC segment came
       // from), which can differ from the owner's other entities entirely.
+      // name goes through disambiguatedName() the same way gmTotalStats()'s
+      // byEntity does - a player controlling two same-named summons is rare,
+      // but the same session-wide letters map keeps it consistent if it
+      // ever collides with an entity shown in the GM's own breakdown too.
+      const letters = disambiguatorsByCombatant(segs);
       const getEntity = (owner, seg) => {
         if (!owner.byEntity.has(seg.combatantId)) {
           owner.byEntity.set(seg.combatantId, {
-            combatantId: seg.combatantId, name: seg.combatantName, actorType: seg.actorType,
+            combatantId: seg.combatantId, name: disambiguatedName(seg.combatantName, seg.combatantId, letters), actorType: seg.actorType,
             inTurnMs: 0, outOfTurnMs: 0, pausedMs: 0, turnCount: 0,
           });
         }
@@ -1766,7 +1980,7 @@
       const lastLiveOwner = lastLiveOwnerByCombatant(segs);
       for (const slot of buildTurnSlots(segs)) {
         const opening = slot.segments[0];
-        if (slot.designatedOwner && opening.category === "player" && isRealTurn(opening) && isTurnStart(opening)) {
+        if (slot.designatedOwner && isRealTurn(opening) && isTurnStart(opening) && slotHasOwnPlayerTime(slot)) {
           const owner = getOwner(slot.designatedOwner);
           owner.turnCount += 1;
           getEntity(owner, opening).turnCount += 1;
@@ -2765,7 +2979,6 @@
     let liveGroupsSeeded = new Set();   // live-group keys already given their one-time default-expanded seed
     let collapsedRounds = new Set();    // round numbers explicitly collapsed by the user - default is expanded
     let openCatSegId = null;            // which segment has its category picker open
-    let boundaryOpenId = null;          // the older (prev) segment's id whose boundary-trade stepper is open, if any
     let selectedSegId = null;           // which CLOSED segment is selected on its group's cut/merge timeline, if any
     let pendingCarve = null;            // { segId, startMs, durMs } - a dragged-out span awaiting an assignment pick
     let mergePair = null;               // { prevId, nextId } - two adjacent segments awaiting a merge confirmation
@@ -2782,7 +2995,6 @@
     function closeAllPickers() {
       openCatSegId = null;
       playerPickerSegId = null;
-      boundaryOpenId = null;
       selectedSegId = null;
       pendingCarve = null;
       mergePair = null;
@@ -2826,11 +3038,15 @@
       if (!document.body.contains(panel)) panel = buildPanel();
       panelVisible = true;
       lastSegSig = null; // freshly built DOM - force a full segment render
+      ui.panelOpen = true;
+      persistUi();
     }
     function closePanel() {
       if (document.body.contains(panel)) panel.remove();
       panelVisible = false;
       buildReopenButton();
+      ui.panelOpen = false;
+      persistUi();
     }
 
     // Keeps the panel inside the viewport. Called on load (the window may have
@@ -2893,7 +3109,7 @@
     // Replaces alert()/confirm(). A browser dialog steals focus from Foundry
     // (which listens for keybinds globally) and looks nothing like the panel;
     // both of these render inside it and dismiss themselves.
-    function toast(message, actionLabel = null, onAction = null) {
+    function toast(message, actionLabel = null, onAction = null, durationMs = null) {
       const el = panel?.querySelector("#ctp-toast");
       if (!el) return;
       if (toastTimer) clearTimeout(toastTimer);
@@ -2909,7 +3125,7 @@
           onAction();
         });
       }
-      toastTimer = setTimeout(hideToast, actionLabel ? 9000 : 3500);
+      toastTimer = setTimeout(hideToast, durationMs ?? (actionLabel ? 9000 : 3500));
     }
     function hideToast() {
       const el = panel?.querySelector("#ctp-toast");
@@ -3275,6 +3491,10 @@
     // toast() reads `panel`, and loadPersisted() runs before buildPanel() -
     // see hard constraint #4 in AGENTS.md on nothing preceding buildPanel().
     if (loadFailed) notifyStorageError("Could not load saved combat-timer data - starting fresh.");
+    // Restore the minimized state. The panel is always built first (hard
+    // constraint #4) and removed again before the browser paints. A load
+    // failure keeps it open, or its warning would never be seen.
+    else if (!ui.panelOpen) closePanel();
 
     // Note: a scene-controls toolbar button was attempted and abandoned.
     // getSceneControlButtons fires exactly once, very early during Foundry's
@@ -3342,6 +3562,12 @@
         label: "Merge pauses & quick turn-order corrections shorter than",
         hint: "A pause this short is dropped - absorbed into whatever ran right before it. A turn-order correction this quick (e.g. an accidental double-click skipping someone, caught right away) is dropped too - folded into the turn that follows instead of tracked as its own segment.",
         min: 0, max: 30000, step: 1000,
+      },
+      {
+        key: "backtrackRecoverableThresholdMs",
+        label: "Still fold turn-order corrections caught within",
+        hint: "Slower than the setting above, but still under this, a correction is folded the same way - just with an Undo toast, in case it was actually a real backtrack (e.g. Delay/reorder) rather than a missed double-click.",
+        min: 0, max: 120000, step: 5000,
       },
       {
         key: "setupPauseThresholdMs",
@@ -3692,7 +3918,7 @@
       const parts = [
         selectedSession, segFilter, openCatSegId ?? "", playerPickerSegId ?? "", [...expandedGroups].sort().join(","),
         [...collapsedRounds].sort().join(","),
-        boundaryOpenId ?? "", selectedSegId ?? "",
+        selectedSegId ?? "",
         pendingCarve ? `${pendingCarve.segId}:${pendingCarve.startMs}:${pendingCarve.durMs}` : "",
         mergePair ? `${mergePair.prevId}:${mergePair.nextId}` : "",
       ];
@@ -3703,9 +3929,8 @@
           // place on already-created segments when a module reveals a
           // hidden NPC name mid-combat, and without it in the signature the
           // list wouldn't reflect that until some other field changed too.
-          // start included alongside end - a boundary trade (see
-          // adjustSegmentBoundary()), a merge, or a carve can each shift or
-          // create a segment's start without its own end ever changing.
+          // start included alongside end - a merge or a carve can each shift
+          // or create a segment's start without its own end ever changing.
           parts.push(`${s.id}:${s.category}:${s.overrideOwnerId ?? ""}:${s.defeated ? 1 : 0}:${s.combatantName}:${s.start}:${s.end === null ? "live" : s.end}`);
         }
       }
@@ -3721,6 +3946,21 @@
       return seg.category === "player"
         ? getCombatantColor(resolvedOwner(seg))
         : (CATEGORY_META[seg.category]?.bg ?? CATEGORY_META.player.bg);
+    }
+
+    // The group's segments actually shown on the cut/merge timeline -
+    // "ignore" segments (a manually-flagged wall-clock gap, not real time)
+    // are excluded entirely, matching how buildTurnSlots() already treats
+    // them ("never becomes part of any slot"). Shown as their own block,
+    // they'd be selectable/cuttable/mergeable, and their duration would
+    // skew every proportional-width and drag-position calculation relative
+    // to what groupTotalMs() (the group header's own displayed total)
+    // already excludes - and index-based "adjacent block" math (the merge
+    // tools) would misfire the moment one sits between two real blocks.
+    // Shared by every timeline render/interaction below so all of them stay
+    // in agreement about which segments are actually on the bar.
+    function timelineSegments(g) {
+      return g.segments.filter((s) => s.category !== "ignore");
     }
 
     // Finds whichever group a segment currently belongs to and re-expands
@@ -3753,7 +3993,7 @@
     // so nothing the bar shows ever contradicts what expanding a segment's
     // own row would reveal.
     function timelineHTML(g) {
-      const segs = g.segments;
+      const segs = timelineSegments(g);
       const span = segs.reduce((sum, s) => sum + segMs(s), 0) || 1;
       const blocks = segs.map((s) => {
         const w = (segMs(s) / span) * 100;
@@ -3794,13 +4034,10 @@
     // early-return "" without the caller needing to know which case applied.
     function carveOrMergeBarHTML(g) {
       if (pendingCarve && g.segments.some((s) => s.id === pendingCarve.segId)) {
-        const seg = findSegment(pendingCarve.segId);
-        const gmOwned = !seg || !resolvedOwner(seg);
         const playerChips = getCombatPlayers().map((p) => `
           <span class="ctp-chip" data-carve-owner="${p.ownerId}"
             style="background:${p.color}; color:${labelColorOn(p.color)};">${escapeHtml(p.name)}</span>`).join("");
         const otherCats = ["gm", "team", "setup", "ignore"]
-          .filter((key) => key !== "setup" || gmOwned)
           .map((key) => `<span class="ctp-chip" data-carve-cat="${key}" data-hover
             style="border:1px solid ${THEME.chipBorder};">${CATEGORY_META[key].label}</span>`).join("");
         return `
@@ -3892,11 +4129,11 @@
     }
 
     function categoryPickerHTML(seg) {
-      // "setup" is GM-only (see CATEGORY_META / defaultCategory()) - never
-      // offered as a choice on a segment a player owns.
-      const gmOwned = !resolvedOwner(seg);
+      // "setup" defaults to GM-owned segments only (see defaultCategory()),
+      // but the manual picker offers it on any segment regardless of owner -
+      // a human deciding "this was really just admin time" overrides the
+      // default the same way any other manual recategorization does.
       const cats = Object.entries(CATEGORY_META)
-        .filter(([key]) => key !== "setup" || gmOwned)
         .map(([key, meta]) => {
         const active = seg.category === key;
         const label = key === "player" ? `${meta.label}…` : meta.label;
@@ -3943,35 +4180,6 @@
         return { primary: ownerName(seg.overrideOwnerId), secondary: technicalName, isNote: true };
       }
       return { primary: technicalName, secondary: fallbackWho, isNote: false };
-    }
-
-    // A thin, clickable divider between two consecutive CLOSED segments
-    // within an expanded group, letting their shared boundary be nudged
-    // (see adjustSegmentBoundary()) - trading time between two EXISTING
-    // segments without creating or destroying either one. Only rendered
-    // when the pair is genuinely adjacent - a filtered view can hide
-    // segments in between, breaking contiguity - and both sides are already
-    // closed; the live running segment already has its own ✂️ Split button
-    // and isn't a trade partner here.
-    function boundaryDividerHTML(prevSeg, nextSeg) {
-      if (prevSeg.end == null || nextSeg.end == null || prevSeg.end !== nextSeg.start) return "";
-      // Both ids encoded directly (pipe-delimited - a UUID never contains
-      // one) rather than re-deriving the neighbor by array position later,
-      // so the handler can't accidentally grab the wrong segment.
-      const key = `${prevSeg.id}|${nextSeg.id}`;
-      const open = boundaryOpenId === key;
-      const stepper = open ? `
-        <div style="display:flex; align-items:center; justify-content:center; gap:5px; font-size:10px; padding:2px 0;">
-          <span data-boundary-delta="${key}|-10" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">−10s</span>
-          <span data-boundary-delta="${key}|-5" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">−5s</span>
-          <span style="font-variant-numeric:tabular-nums; opacity:0.7;">${formatClock(prevSeg.end)}</span>
-          <span data-boundary-delta="${key}|5" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">+5s</span>
-          <span data-boundary-delta="${key}|10" data-hover style="cursor:pointer; padding:0 5px; border-radius:4px; border:1px solid ${THEME.chipBorder};">+10s</span>
-        </div>` : "";
-      return `
-        <div data-boundary-toggle="${key}" data-hover title="Nudge the boundary between these two segments"
-             style="text-align:center; opacity:0.35; font-size:9px; cursor:pointer; letter-spacing:1px; padding:1px 0;">⋯</div>
-        ${stepper}`;
     }
 
     function segRowHTML(seg) {
@@ -4148,7 +4356,7 @@
       // once the group is fully closed; a still-live group keeps exactly the
       // plain row list it always had, nothing new here.
       const timeline = live ? "" : timelineHTML(g);
-      const children = visible.map((s, i) => (i > 0 ? boundaryDividerHTML(visible[i - 1], s) : "") + segRowHTML(s)).join("");
+      const children = visible.map((s) => segRowHTML(s)).join("");
       return `
         <div style="border-bottom:1px solid rgba(255,255,255,0.05); background:#1b1b23;">
           ${header}
@@ -4347,10 +4555,17 @@
           const cat = node.dataset.cat;
           if (cat === "player") {
             // Don't assign straight away - open the player list, so the time
-            // can go to somebody other than the technical owner.
+            // can go to somebody other than the technical owner. This only
+            // ever fires from inside an already-open category picker (the
+            // "Player…" chip lives in categoryPickerHTML()'s own output), so
+            // closeAllPickers() has to be followed by re-affirming
+            // openCatSegId - otherwise categoryPickerHTML(seg), gated on
+            // openCatSegId === seg.id, stops rendering entirely and the
+            // whole picker (player list included) collapses on this click.
             const opening = playerPickerSegId !== seg.id;
             const attr = node.closest("[data-anchor-seg]") ? "data-anchor-seg" : "data-anchor-group";
             closeAllPickers();
+            openCatSegId = seg.id;
             if (opening) playerPickerSegId = seg.id;
             renderPanel();
             if (opening) scrollPickerIntoView(attr, seg.id);
@@ -4377,33 +4592,6 @@
           markSelectedSessionDirty();
           persist();
           toast(pick === "__default__" ? "Back to the default owner." : `Reassigned to ${ownerName(pick)}.`);
-          renderPanel();
-        });
-      });
-      host.querySelectorAll("[data-boundary-toggle]").forEach((node) => {
-        node.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          const key = node.dataset.boundaryToggle;
-          const opening = boundaryOpenId !== key;
-          closeAllPickers();
-          if (opening) boundaryOpenId = key;
-          renderPanel();
-        });
-      });
-      host.querySelectorAll("[data-boundary-delta]").forEach((node) => {
-        node.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          const [prevId, nextId, deltaStr] = node.dataset.boundaryDelta.split("|");
-          const prevSeg = findSegment(prevId);
-          const nextSeg = findSegment(nextId);
-          if (!prevSeg || !nextSeg) return;
-          const applied = adjustSegmentBoundary(prevSeg, nextSeg, Number(deltaStr) * 1000);
-          if (applied === 0) {
-            toast("Can't move the boundary any further - a segment can't shrink below 1s.");
-            return;
-          }
-          markSelectedSessionDirty();
-          persist();
           renderPanel();
         });
       });
@@ -4448,8 +4636,9 @@
           if (!rect.width) return;
           const g = buildDisplayGroups().find((gr) => gr.key === track.dataset.track);
           if (!g) return;
-          const span = g.segments.reduce((sum, s) => sum + segMs(s), 0) || 1;
-          const segStart = g.segments.slice(0, g.segments.indexOf(seg)).reduce((sum, s) => sum + segMs(s), 0);
+          const segs = timelineSegments(g);
+          const span = segs.reduce((sum, s) => sum + segMs(s), 0) || 1;
+          const segStart = segs.slice(0, segs.indexOf(seg)).reduce((sum, s) => sum + segMs(s), 0);
           const x = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
           track.querySelectorAll(".ctp-band, .ctp-cutline, .ctp-tip").forEach((n) => n.remove());
           const tip = document.createElement("div");
@@ -4489,12 +4678,13 @@
           if (!seg) return;
           const g = buildDisplayGroups().find((gr) => gr.segments.some((s) => s.id === segId));
           if (!g) return;
-          const span = g.segments.reduce((sum, s) => sum + segMs(s), 0) || 1;
-          const segStart = g.segments.slice(0, g.segments.indexOf(seg)).reduce((sum, s) => sum + segMs(s), 0);
+          const segs = timelineSegments(g);
+          const span = segs.reduce((sum, s) => sum + segMs(s), 0) || 1;
+          const segStart = segs.slice(0, segs.indexOf(seg)).reduce((sum, s) => sum + segMs(s), 0);
           const totalMs = segMs(seg);
           const x = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
           const clampRel = (px) => Math.max(MIN_SEGMENT_MS, Math.min(totalMs - MIN_SEGMENT_MS, (px / rect.width) * span - segStart));
-          if (totalMs < 2 * MIN_SEGMENT_MS) {
+          if (!canRetroSplit(seg)) {
             toast("Too short to cut further.");
             return;
           }
@@ -4527,10 +4717,11 @@
           const dir = Number(node.dataset.mergeDir);
           const g = buildDisplayGroups().find((gr) => gr.segments.some((s) => s.id === selectedSegId));
           if (!g) return;
-          const idx = g.segments.findIndex((s) => s.id === selectedSegId);
+          const segs = timelineSegments(g);
+          const idx = segs.findIndex((s) => s.id === selectedSegId);
           const otherIdx = idx + dir;
-          if (otherIdx < 0 || otherIdx >= g.segments.length) return;
-          const [prevSeg, nextSeg] = dir < 0 ? [g.segments[otherIdx], g.segments[idx]] : [g.segments[idx], g.segments[otherIdx]];
+          if (otherIdx < 0 || otherIdx >= segs.length) return;
+          const [prevSeg, nextSeg] = dir < 0 ? [segs[otherIdx], segs[idx]] : [segs[idx], segs[otherIdx]];
           mergePair = { prevId: prevSeg.id, nextId: nextSeg.id };
           renderPanel();
         });
@@ -4552,8 +4743,9 @@
           if (!targetBlk) return;
           const g = buildDisplayGroups().find((gr) => gr.segments.some((s) => s.id === selectedSegId));
           if (!g) return;
-          const i = g.segments.findIndex((s) => s.id === selectedSegId);
-          const j = g.segments.findIndex((s) => s.id === targetBlk.dataset.blkSeg);
+          const segs = timelineSegments(g);
+          const i = segs.findIndex((s) => s.id === selectedSegId);
+          const j = segs.findIndex((s) => s.id === targetBlk.dataset.blkSeg);
           if (j >= 0 && Math.abs(i - j) === 1) targetBlk.classList.add("ctp-blk-mtarget");
         });
         const endHold = (ev) => {
@@ -4564,10 +4756,11 @@
           if (!targetBlk) return;
           const g = buildDisplayGroups().find((gr) => gr.segments.some((s) => s.id === selectedSegId));
           if (!g) return;
-          const i = g.segments.findIndex((s) => s.id === selectedSegId);
-          const j = g.segments.findIndex((s) => s.id === targetBlk.dataset.blkSeg);
+          const segs = timelineSegments(g);
+          const i = segs.findIndex((s) => s.id === selectedSegId);
+          const j = segs.findIndex((s) => s.id === targetBlk.dataset.blkSeg);
           if (j < 0 || Math.abs(i - j) !== 1) return;
-          const [prevSeg, nextSeg] = i < j ? [g.segments[i], g.segments[j]] : [g.segments[j], g.segments[i]];
+          const [prevSeg, nextSeg] = i < j ? [segs[i], segs[j]] : [segs[j], segs[i]];
           mergePair = { prevId: prevSeg.id, nextId: nextSeg.id };
           renderPanel();
         };
@@ -4747,11 +4940,12 @@
       parseHexRgb, darkenHex, relLuminance, labelColorOn, hashToHex, hslToHex, pct,
       PC_ACTOR_TYPE, isPcActorType, hasCombatContext, resolvedOwner, isPlayerControlled,
       isRealTurn, isTurnStart, opensDisplayGroup, segMs, defaultCategory,
-      MIN_SEGMENT_MS, canRetroSplit, adjustSegmentBoundary, isQuickTurnCorrection,
+      MIN_SEGMENT_MS, canRetroSplit, isQuickTurnCorrection, isSoftTurnCorrection,
       MAX_BAR_ENTITIES, orderAndShade, capEntities, mergeAlienEntities,
       gaussianRandom, randomGaussianDurationMs,
       lastLiveOwnerByCombatant, effectiveOwner, npcAggregate, categoryTotals,
-      buildTurnSlots, ownTurnSlotsByOwner, betweenTurnStats, turnWindowStats,
+      disambiguatorsByCombatant, disambiguatedName,
+      buildTurnSlots, slotHasOwnPlayerTime, ownTurnSlotsByOwner, betweenTurnStats, turnWindowStats,
       absoluteWaitStats, sessionTotalMs, countsForGM, gmTotalStats, gmRoundStats, roundPacingStats,
       funFactsStats, gmOverheadStats, bucketTimeByOwner, sessionCompareStats, pauseSummaryStats,
       campaignLogEntry,

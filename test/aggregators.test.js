@@ -10,6 +10,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
   lastLiveOwnerByCombatant, effectiveOwner, npcAggregate, categoryTotals,
+  disambiguatorsByCombatant, disambiguatedName,
   buildTurnSlots, ownTurnSlotsByOwner, betweenTurnStats, turnWindowStats,
   absoluteWaitStats, sessionTotalMs, countsForGM, gmTotalStats, gmRoundStats,
   roundPacingStats, funFactsStats, gmOverheadStats, bucketTimeByOwner, sessionCompareStats,
@@ -70,31 +71,36 @@ test("buildTurnSlots: 'delay-resume' reattaches to the same combatant's own earl
   assert.equal(slots[1].end, 5000); // p2's slot untouched by p1's resume
 });
 
-// Regression test: "backtrack" (a GM revisiting an already-finished turn to
-// fix a mistake) used to fall through to the generic "absorb into whatever
-// slot is currently last open" branch, same as any other continuation -
-// which is wrong specifically for backtrack, since "whatever's last open"
-// can easily belong to a completely different combatant.
-test("buildTurnSlots: 'backtrack' reattaches to the revisited combatant's own earlier slot, not whatever's currently open", () => {
+// Regression test: "backtrack" (a GM revisiting an already-finished turn,
+// slower than isQuickTurnCorrection()'s window) used to reattach to the
+// revisited combatant's own earlier slot. It no longer does - it opens its
+// own independent slot instead (isTurnStart() includes it), since it's
+// presumptively GM reorganization time (defaultCategory() defaults it to
+// "gm" regardless of ownership), not a continuation of that combatant's
+// turn. Reattaching used to let a slow backtrack stretch a combatant's own
+// earlier slot arbitrarily far into the future - sometimes past a LATER
+// turn's own start, producing a structurally nonsensical negative gap in
+// betweenTurnStats().
+test("buildTurnSlots: 'backtrack' opens its own independent slot, not reattached to the revisited combatant's earlier one", () => {
   const segs = [
     seg({ id: "alice-turn", combatantId: "pc-alice", ownerId: "alice", trigger: "turn", start: 0, end: 1000, round: 2 }),
     seg({ id: "bob-turn", combatantId: "pc-bob", ownerId: "bob", trigger: "turn", start: 1000, end: 4000, round: 2 }),
-    // GM navigates back to Alice by mistake - her own initiative never
+    // GM navigates back to Alice to fix a mistake - her own initiative never
     // changed (that classification happens in switchTurn(), not tested
     // here - buildTurnSlots() only cares about the trigger already assigned).
-    seg({ id: "alice-backtrack", combatantId: "pc-alice", ownerId: "alice", trigger: "backtrack", start: 4000, end: 4200, round: 2 }),
+    seg({ id: "alice-backtrack", combatantId: "pc-alice", ownerId: "alice", category: "gm", trigger: "backtrack", start: 4000, end: 4200, round: 2 }),
   ];
   const slots = buildTurnSlots(segs);
-  assert.equal(slots.length, 2);
-  assert.equal(slots[0].designatedOwner, "alice");
-  assert.deepEqual(slots[0].segments.map((s) => s.id), ["alice-turn", "alice-backtrack"]);
-  assert.equal(slots[0].end, 4200); // NOT bob's slot stretched to include this
-  assert.equal(slots[1].designatedOwner, "bob");
-  assert.equal(slots[1].end, 4000); // bob's own slot untouched
+  assert.equal(slots.length, 3); // three independent slots, not two
+  assert.deepEqual(slots[0].segments.map((s) => s.id), ["alice-turn"]);
+  assert.equal(slots[0].end, 1000); // alice's own earlier slot is untouched by the backtrack
   assert.deepEqual(slots[1].segments.map((s) => s.id), ["bob-turn"]);
+  assert.equal(slots[1].end, 4000); // bob's slot is also untouched
+  assert.equal(slots[2].designatedOwner, "alice");
+  assert.deepEqual(slots[2].segments.map((s) => s.id), ["alice-backtrack"]);
 });
 
-test("buildTurnSlots: an 'ignore' gap clears pending delay/backtrack reattachment, same as it breaks an ordinary slot", () => {
+test("buildTurnSlots: an 'ignore' gap clears pending delay reattachment, same as it breaks an ordinary slot", () => {
   const segs = [
     seg({ id: "a-announce", combatantId: "pc1", ownerId: "p1", trigger: "turn", start: 0, end: 100, round: 1 }),
     seg({ id: "gap", combatantId: "pc1", ownerId: "p1", category: "ignore", trigger: "pause", start: 100, end: 200, round: 1 }),
@@ -108,16 +114,20 @@ test("buildTurnSlots: an 'ignore' gap clears pending delay/backtrack reattachmen
 
 // Regression test: reattachment used to be tracked in a single map cleared
 // whenever "the previous segment's round differs from this one" - but a
-// backtrack/delay-resume segment can itself carry an EARLIER round than its
-// chronological neighbors (a GM can navigate back a full round, not just
-// within one), which wiped out an unrelated, still-relevant round's entry.
-test("buildTurnSlots: reattachment is keyed by round, so a backtrack segment carrying an earlier round doesn't disrupt a later round's own delay tracking", () => {
+// delay-resume segment can itself carry an EARLIER round than its
+// chronological neighbors (the GM can navigate back a full round, not just
+// within one - here, via an interleaved "backtrack" for a different
+// combatant, which now opens its own ordinary slot rather than reattaching
+// itself, but still exercises the same "a differently-rounded segment sits
+// in between" scenario), which wiped out an unrelated, still-relevant
+// round's entry.
+test("buildTurnSlots: reattachment is keyed by round, so an interleaved segment from a different round doesn't disrupt a later round's own delay tracking", () => {
   const segs = [
     // Round 2: p1 delays.
     seg({ id: "r2-announce", combatantId: "pc1", ownerId: "p1", trigger: "turn", start: 0, end: 100, round: 2 }),
     seg({ id: "r2-other", combatantId: "pc2", ownerId: "p2", trigger: "turn", start: 100, end: 200, round: 2 }),
     // GM briefly backtracks a FULL ROUND to round 1 to fix something unrelated.
-    seg({ id: "r1-backtrack", combatantId: "pc3", ownerId: "p3", trigger: "backtrack", start: 200, end: 250, round: 1 }),
+    seg({ id: "r1-backtrack", combatantId: "pc3", ownerId: "p3", category: "gm", trigger: "backtrack", start: 200, end: 250, round: 1 }),
     // p1's delayed turn resolves, still round 2.
     seg({ id: "r2-resume", combatantId: "pc1", ownerId: "p1", trigger: "delay-resume", start: 250, end: 350, round: 2 }),
   ];
@@ -202,6 +212,31 @@ test("gmOverheadStats splits a genuinely unclaimed monster turn from a manual 'g
   assert.deepEqual(overhead.byMonster[0], { combatantId: "gob1", name: "Goblin", ms: 1000 });
 });
 
+test("disambiguatorsByCombatant: only a name shared by 2+ combatants gets a letter, ordered by first appearance", () => {
+  const segs = [
+    seg({ id: "a", combatantId: "gob2", combatantName: "Goblin", start: 500, end: 600 }), // "Goblin" seen 2nd overall (start 500) but combatantId gob2's own first sighting
+    seg({ id: "b", combatantId: "gob1", combatantName: "Goblin", start: 0, end: 100 }),   // gob1's first sighting - earliest, so "A"
+    seg({ id: "c", combatantId: "gob1", combatantName: "Goblin", start: 700, end: 800 }), // gob1 again - shouldn't move its letter or duplicate an entry
+    seg({ id: "d", combatantId: "uniq1", combatantName: "Lone Wolf", start: 50, end: 60 }), // no collision - no letter at all
+  ];
+  const letters = disambiguatorsByCombatant(segs);
+  assert.equal(letters.get("gob1"), "A"); // earliest start (0) among the two "Goblin" combatants
+  assert.equal(letters.get("gob2"), "B");
+  assert.equal(letters.has("uniq1"), false);
+  assert.equal(disambiguatedName("Goblin", "gob1", letters), "Goblin A");
+  assert.equal(disambiguatedName("Lone Wolf", "uniq1", letters), "Lone Wolf");
+});
+
+test("gmTotalStats and gmOverheadStats apply the SAME letters to the same combatantId, so the two reports never disagree", () => {
+  const segs = [
+    seg({ id: "a", combatantId: "gob1", combatantName: "Goblin", ownerId: null, category: "gm", start: 0, end: 1000 }),
+    seg({ id: "b", combatantId: "gob2", combatantName: "Goblin", ownerId: null, category: "gm", start: 1000, end: 1500 }),
+  ];
+  const byId = (rows) => Object.fromEntries(rows.map((r) => [r.combatantId, r.name]));
+  assert.deepEqual(byId(gmTotalStats(segs).byEntity), { gob1: "Goblin A", gob2: "Goblin B" });
+  assert.deepEqual(byId(gmOverheadStats(segs).byMonster), { gob1: "Goblin A", gob2: "Goblin B" });
+});
+
 test("gmOverheadStats: a claimed segment (real ownerId, not manually recategorized) contributes to neither bucket", () => {
   const segs = [seg({ combatantId: "pc1", ownerId: "p1", category: "player", start: 0, end: 1000 })];
   const overhead = gmOverheadStats(segs);
@@ -266,6 +301,32 @@ test("ownTurnSlotsByOwner only counts a player's own real turn-opening slots", (
   assert.equal(byOwner.has(null), false); // the GM/monster slot has no designatedOwner
   assert.equal(spanStart, 0);
   assert.equal(spanEnd, 3500);
+});
+
+// Real-world case: the round's opening "turn" segment (a few idle seconds
+// before anyone reacts) gets manually recategorized to "team"/"setup"
+// along with the pause that follows it, e.g. for a whole-table huddle at
+// the top of a round - the player's actual turn only really starts at the
+// "unpause". The slot's first segment is no longer "player", but the
+// player's own decision-time still shows up later in the same slot.
+test("ownTurnSlotsByOwner still counts a slot whose OPENER was recategorized away, as long as a later segment in it is still the owner's own 'player' time", () => {
+  const segs = [
+    seg({ id: "t1", trigger: "turn", combatantId: "pc1", ownerId: "p1", category: "team", start: 0, end: 2000 }),
+    seg({ id: "pause1", trigger: "pause", combatantId: "pc1", ownerId: "p1", category: "team", start: 2000, end: 30_000 }),
+    seg({ id: "unpause1", trigger: "unpause", combatantId: "pc1", ownerId: "p1", category: "player", start: 30_000, end: 45_000 }),
+  ];
+  const { byOwner } = ownTurnSlotsByOwner(segs);
+  assert.equal(byOwner.get("p1").length, 1); // still counted, not dropped
+  assert.equal(byOwner.get("p1")[0].segments[0].id, "t1"); // the slot itself is unchanged - still opens at the "team"-tagged segment
+});
+
+test("ownTurnSlotsByOwner still excludes a 'backtrack' slot that was never manually recategorized to 'player'", () => {
+  const segs = [
+    seg({ id: "t1", trigger: "turn", combatantId: "pc1", ownerId: "p1", category: "player", start: 0, end: 1000 }),
+    seg({ id: "bt1", trigger: "backtrack", combatantId: "pc1", ownerId: "p1", category: "gm", start: 1000, end: 2000 }),
+  ];
+  const { byOwner } = ownTurnSlotsByOwner(segs);
+  assert.equal(byOwner.get("p1").length, 1); // only the genuine "t1" turn counts, not the untouched "backtrack"
 });
 
 test("roundPacingStats buckets by round then owner, using the sentinel keys for GM/Team/Setup", () => {

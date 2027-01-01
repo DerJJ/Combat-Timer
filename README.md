@@ -16,7 +16,7 @@ The Post report button posts one of eight reports to chat, visible only to you a
 
 ### Bar chart
 
-Total time per player plus one combined GM bar, sorted by time spent, with a percentage of the session total next to each. If a player controls more than one token (a character plus a familiar or summon), their bar splits into one segment per token — their own character always rightmost in their full color, other tokens trailing to the left in progressively darker shades, labelled by name where they're wide enough. Past four tokens the smallest are merged into a single "+N more" segment, since more shades than that stop being tellable apart. A thin second row appears under a player's bar whenever they have any paused or reassigned ("out-of-turn") time, breaking each token's segment down further so you can see at a glance how much of it was normal turn time versus a pause or a reassignment; a small legend under the chart says which colour is which.
+Total time per player plus one combined GM bar, sorted by time spent, with a percentage of the session total next to each. Below the GM bar, each monster gets its own thinner bar; monsters that share a name are told apart by a letter (Ghoul A, Ghoul B). If a player controls more than one token (a character plus a familiar or summon), their bar splits into one segment per token — their own character always rightmost in their full color, other tokens trailing to the left in progressively darker shades, labelled by name where they're wide enough. Past four tokens the smallest are merged into a single "+N more" segment, since more shades than that stop being tellable apart. A thin second row appears under a player's bar whenever they have any paused or reassigned ("out-of-turn") time, breaking each token's segment down further so you can see at a glance how much of it was normal turn time versus a pause or a reassignment; a small legend under the chart says which colour is which.
 
 ![Bar chart report — total time per player and the GM](screenshots/report-bar-chart.png)
 
@@ -68,19 +68,24 @@ Like Recent Combats, but reaching much further back — every finished session g
 
 ### Opening the panel
 
-The panel opens automatically. If you close it (✕), a small reopen button appears on the left edge of the screen, vertically centered — that's the way back in.
+The panel opens automatically the first time. Minimize it with ✕ and it shrinks to a small ⚔️ button on the left edge of the screen, vertically centered — click that to bring the panel back. Either way, the state is remembered: if you minimized the panel, it stays minimized after a reload until you open it again. Time tracking keeps running while it's minimized.
+
+![The minimized panel — a small crossed-swords button](screenshots/panel-minimized.png)
 
 ### The panel
 
 Top to bottom, the panel reads in the order things are scoped:
 
-- **Header**: `⋯` opens the actions menu (new session, delete an archived one, export, import — replacing the viewed session or as a new archived entry, undo the last import, dummy data, reset the panel's position, settings). `✕` hides the panel — a small `⚔️` button appears on the left edge of the screen to bring it back. Drag the header to move the panel; its position is remembered.
-- **Settings** (in the `⋯` menu): adjust two of the tracking thresholds — how short a pause has to be to get merged away as noise, and how short the segment before a pause has to be for it to default to Setup — with the same −/+ stepper used for the archived-session limit.
+- **Header**: `⋯` opens the actions menu (new session, delete an archived one, export, import — replacing the viewed session or as a new archived entry, undo the last import, dummy data, reset the panel's position, settings). `✕` minimizes the panel to the `⚔️` button. Drag the header to move the panel; its position is remembered.
+- **Settings** (in the `⋯` menu): adjust three tracking thresholds — how short a pause or turn-order correction has to be to get merged away as noise, how quickly a slower turn-order correction has to be caught to still be folded away (with an Undo), and how short the segment before a pause has to be for it to default to Setup — with the same −/+ stepper used for the archived-session limit.
 - **Session picker**: **Now** switches to live tracking; **Archived** opens a list of finished combats, each labeled by when it started, to pick which one is shown and which one a chat report covers. The list also has a small control to change how many archived sessions are kept (10 by default) — lowering it removes the oldest right away, and archiving past the limit removes the oldest automatically with a toast saying so.
 - **Live line**: the current round and turn, the session total, and whoever is on the clock right now with their running time. **✂️ Split** cuts the running segment in two right there, e.g. to carve out a reaction mid-turn so it can be categorized separately.
 - **Summary**: one bar showing how the session's time divides up. Hover a slice for the name and total. **Details** expands it into a labelled list of everyone, plus the Team and Setup categories when they have any time.
 - **Filter**: narrows the segment list to Setup/Ignore, to anything you've reassigned, or to segments over a minute.
-- **Segment list**: every tracked slice of time for the session, newest first, grouped by turn. A turn that was never split is a single row; one that was split collapses into a `▸ 3 parts` row you can open. Each segment shows its start time, who it belongs to, its duration, and a category chip — click the chip to change it to **Player**, **GM**, **Team**, **Setup**, or **Ignore**. Choosing *Player…* lets you hand the time to any player, not just whoever's turn it technically was (an Attack of Opportunity, say). **Ignore** drops a slice out of every total — for when the session picks back up days later and one segment ends up spanning the whole real-world gap: split it with ✂️ first, then mark the now-closed, days-long segment Ignore.
+- **Segment list**: every tracked slice of time for the session, newest first, grouped by round and turn. Click a round to collapse it. A turn that was never split is a single row; one that was split collapses into a `▸ 3 parts` row you can open. Each segment shows its start time, who it belongs to, its duration, and a category chip — click the chip to change it to **Player**, **GM**, **Team**, **Setup**, or **Ignore**. Choosing *Player…* lets you hand the time to any player, not just whoever's turn it technically was (an Attack of Opportunity, say). **Ignore** drops a slice out of every total — for when the session picks back up days later and one segment ends up spanning the whole real-world gap: split it with ✂️ first, then mark the now-closed, days-long segment Ignore.
+- **Cut/merge timeline**: opening a finished turn shows it as a bar. Click a block to select it, then click inside it to cut it there, or drag across it to mark a span and hand that time to someone else. The ◀ ▶ arrows merge the selected block into its neighbor.
+
+  ![The cut/merge timeline of a turn with three parts](screenshots/panel-timeline.png)
 - **Drag the handle** under the list to make the segment list taller or shorter. The size is remembered.
 - **Post report**: pick a report from the list — see [Reports](#reports) above. Every report goes to chat as a whisper to yourself.
 
