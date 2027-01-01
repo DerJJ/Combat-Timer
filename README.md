@@ -102,12 +102,11 @@ Starting a new combat encounter automatically archives the previous session and 
 
 1. Install the Tampermonkey extension for your browser.
 2. **Chrome/Edge/other Chromium browsers:** open `chrome://extensions`, find Tampermonkey, and make sure **"Allow User Scripts"** (sometimes shown as Developer Mode) is turned on. Without this, Chromium-based browsers silently refuse to run any userscript at all — Tampermonkey itself will usually show a banner about this in its dashboard if it's missing. Firefox doesn't need this step.
-3. Open the Tampermonkey dashboard and create a new script (the **+** tab).
-4. Delete the default template and paste in the full contents of `foundry-combat-timer.user.js`.
-5. Near the top of the script, replace the placeholder `@match` lines with your own Foundry server URL(s):
+3. Open [`foundry-combat-timer.user.js`](https://raw.githubusercontent.com/DerJJ/Combat-Timer/main/foundry-combat-timer.user.js) and confirm the installation. If Tampermonkey doesn't offer to install it, create a new script in its dashboard (the **+** tab) and paste in the contents of the file.
+4. Tell the script which Foundry servers to run on. It only comes with placeholder addresses, so it does nothing until you do this. In the Tampermonkey dashboard, open the script, switch to its **Settings** tab and add your server under **User matches**:
    ```
-   // @match        https://your-server.example.com/*
+   https://your-server.example.com/*
    ```
-   Add one `@match` line per server you play on — there's no limit.
-6. Save (Ctrl+S). Make sure the script's toggle is switched on in the Tampermonkey dashboard.
-7. Open your Foundry server and refresh the page.
+   Add one entry per server you play on — there's no limit. You can also edit the `@match` lines at the top of the script instead, but an update can replace those with the placeholders again.
+5. Make sure the script's toggle is switched on in the Tampermonkey dashboard.
+6. Open your Foundry server and refresh the page.
