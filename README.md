@@ -103,10 +103,9 @@ Starting a new combat encounter automatically archives the previous session and 
 1. Install the Tampermonkey extension for your browser.
 2. **Chrome/Edge/other Chromium browsers:** open `chrome://extensions`, find Tampermonkey, and make sure **"Allow User Scripts"** (sometimes shown as Developer Mode) is turned on. Without this, Chromium-based browsers silently refuse to run any userscript at all — Tampermonkey itself will usually show a banner about this in its dashboard if it's missing. Firefox doesn't need this step.
 3. Open [`foundry-combat-timer.user.js`](https://raw.githubusercontent.com/DerJJ/Combat-Timer/main/foundry-combat-timer.user.js) and confirm the installation. If Tampermonkey doesn't offer to install it, create a new script in its dashboard (the **+** tab) and paste in the contents of the file.
-4. Tell the script which Foundry servers to run on. It only comes with placeholder addresses, so it does nothing until you do this. In the Tampermonkey dashboard, open the script, switch to its **Settings** tab and add your server under **User matches**:
-   ```
-   https://your-server.example.com/*
-   ```
-   Add one entry per server you play on — there's no limit. You can also edit the `@match` lines at the top of the script instead, but an update can replace those with the placeholders again.
-5. Make sure the script's toggle is switched on in the Tampermonkey dashboard.
-6. Open your Foundry server and refresh the page.
+4. Make sure the script's toggle is switched on in the Tampermonkey dashboard.
+5. Open your Foundry server and refresh the page.
+
+### Which pages it runs on
+
+The script matches `*://*/game`, the normal address of a running Foundry world, so it works on any server without setup. Only if your server uses a route prefix (for example `https://example.com/foundry/game`) do you have to add that address yourself: in the Tampermonkey dashboard, open the script, switch to its **Settings** tab and add it under **User matches**. Entries there are kept when the script updates.

@@ -202,4 +202,4 @@ Always self-only ("self roll" semantics) — there is deliberately no in-panel "
 
 ## Multi-server support
 
-`@match` in the userscript header is a plain static list — one line per Foundry server URL, no dynamic logic. Duplicate the line to add more.
+`@match` in the userscript header is the generic `*://*/game`, which covers the game page of any Foundry server. Servers with a route prefix need an extra match, added by the user in Tampermonkey (user matches survive updates, edits to the header don't).

@@ -1,13 +1,10 @@
 // ==UserScript==
 // @name         Foundry VTT Combat Timer
 // @namespace    https://local.private/
-// @version      0.3
+// @version      0.3.1
 // @author       DerJJ/Umek
 // @description  Persistent, segmented combat time tracking with an adjustable archived-session history plus a long-term campaign log, automatic new session on combat start, dummy data button, Player/GM/Team/Setup/Ignore categorization with manual reassignment, player/GM colors, JSON export/import, and eight self-roll chat reports (bar chart, player list, round pacing, fun facts, GM overhead, recent combats, pauses, campaign trend) for dnd5e & pf2e
-// @match        https://YOUR-SERVER-1.example.com/*
-// @match        https://YOUR-SERVER-2.example.com/*
-// @match        https://YOUR-SERVER-3.example.com/*
-// @match        https://YOUR-SERVER-4.example.com/*
+// @match        *://*/game
 // @grant        none
 // @run-at       document-idle
 // @downloadURL  https://raw.githubusercontent.com/DerJJ/Combat-Timer/main/foundry-combat-timer.user.js
@@ -15,8 +12,8 @@
 // @supportURL   https://github.com/DerJJ/Combat-Timer/issues
 // @icon         https://raw.githubusercontent.com/DerJJ/Combat-Timer/main/icon.webp
 // ==/UserScript==
-// Add one @match line per Foundry server you play on - just duplicate the
-// line above and swap in the URL. No limit on how many you add.
+// Matches the game page of any Foundry server. Only a server with a route prefix
+// (e.g. https://example.com/foundry/game) needs its own @match line or user match.
 
 (function () {
   'use strict';
@@ -3472,11 +3469,13 @@
 
     function buildReopenButton() {
       if (document.getElementById("ctp-reopen")) return;
+      // z-index: this is the only way back into the panel, so it stays above other
+      // scripts' buttons (Foundry Module Archiver/Party Exporter use 99999).
       const btn = document.createElement("div");
       btn.id = "ctp-reopen";
       btn.textContent = "⚔️";
       btn.style.cssText = `
-        position: fixed; left: 12px; top: 50%; transform: translateY(-50%); z-index: 9999;
+        position: fixed; left: 12px; top: 50%; transform: translateY(-50%); z-index: 100000;
         width: 34px; height: 34px; border-radius: 50%; background: ${THEME.headerBg};
         border: 1px solid ${THEME.border}; display:flex; align-items:center; justify-content:center;
         cursor:pointer; box-shadow: 0 4px 12px rgba(0,0,0,0.4);
